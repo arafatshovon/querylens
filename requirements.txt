@@ -3,3 +3,4 @@ uvicorn
 lida
 openai
 llmx
+python-dotenv
