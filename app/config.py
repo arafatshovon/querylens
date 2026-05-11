@@ -1,0 +1,36 @@
+import os
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+
+@dataclass
+class Settings:
+    app_name: str = "QueryLens LIDA Service"
+    storage_dir: Path = Path("storage")
+    sqlite_path: Path = Path("storage/querylens.db")
+    max_upload_bytes: int = 100 * 1024 * 1024
+    sample_rows: int = 50
+    max_lida_rows: int = 5000
+    lida_timeout_seconds: int = 120
+    openai_api_key: str | None = None
+    openai_model: str = "gpt-4o-mini"
+    lida_library: Literal["seaborn", "matplotlib", "plotly"] = "seaborn"
+
+
+@lru_cache
+def get_settings() -> Settings:
+    storage_dir = Path(os.getenv("STORAGE_DIR", "storage"))
+    return Settings(
+        app_name=os.getenv("APP_NAME", "QueryLens LIDA Service"),
+        storage_dir=storage_dir,
+        sqlite_path=Path(os.getenv("SQLITE_PATH", str(storage_dir / "querylens.db"))),
+        max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))),
+        sample_rows=int(os.getenv("SAMPLE_ROWS", "50")),
+        max_lida_rows=int(os.getenv("MAX_LIDA_ROWS", "5000")),
+        lida_timeout_seconds=int(os.getenv("LIDA_TIMEOUT_SECONDS", "120")),
+        openai_api_key=os.getenv("OPENAI_API_KEY"),
+        openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        lida_library=os.getenv("LIDA_LIBRARY", "seaborn"),  # type: ignore[arg-type]
+    )

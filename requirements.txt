@@ -4,3 +4,8 @@ lida
 openai
 llmx
 python-dotenv
+pandas
+openpyxl
+python-multipart
+pytest
+httpx
