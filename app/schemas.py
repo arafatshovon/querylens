@@ -60,6 +60,3 @@ class VisualizationRequest(BaseModel):
     library: str | None = None
 
 
-class GoalsRequest(BaseModel):
-    n: int = Field(default=4, ge=1, le=10)
-

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Callable
 from uuid import uuid4
@@ -8,8 +9,11 @@ from fastapi import BackgroundTasks
 
 from .config import Settings
 from .data_processing import prepare_dataset
-from .lida_adapter import LidaAdapter, load_summary
-from .repository import Repository, to_json, utcnow
+from .lida_adapter import LidaAdapter
+from .repository import Repository, from_json, to_json, utcnow
+
+
+logger = logging.getLogger(__name__)
 
 
 class JobRunner:
@@ -75,43 +79,65 @@ class JobRunner:
             self.repo.update_dataset(dataset["id"], status="failed", error=str(exc))
             self._fail(job_id, "Dataset profiling failed.", exc)
 
-    def summarize_dataset(self, job_id: str) -> None:
-        job, dataset = self._job_dataset(job_id)
-        if not job or not dataset:
-            return
-        self._start(job_id)
-        self.repo.update_dataset(dataset["id"], summary_status="running")
-        try:
-            if not dataset.get("lida_path"):
-                raise RuntimeError("Dataset is not profiled yet.")
-            summary = self.lida.summarize(Path(dataset["lida_path"]))
-            self.repo.update_dataset(dataset["id"], summary_status="succeeded", summary_json=to_json(summary))
-            self._succeed(job_id, {"dataset_id": dataset["id"], "summary": summary})
-        except Exception as exc:
-            self.repo.update_dataset(dataset["id"], summary_status="failed")
-            self._fail(job_id, "LIDA summary generation failed.", exc)
-
-    def generate_goals(self, job_id: str, n: int) -> None:
+    def visualize_with_pipeline(self, job_id: str, prompt: str, library: str | None) -> None:
         job, dataset = self._job_dataset(job_id)
         if not job or not dataset:
             return
         self._start(job_id)
         try:
-            goals = self.lida.goals(load_summary(dataset), n=n)
-            self._succeed(job_id, {"dataset_id": dataset["id"], "goals": goals})
-        except Exception as exc:
-            self._fail(job_id, "LIDA goal generation failed.", exc)
-
-    def visualize(self, job_id: str, prompt: str, library: str | None) -> None:
-        job, dataset = self._job_dataset(job_id)
-        if not job or not dataset:
-            return
-        self._start(job_id)
-        try:
-            result = self.lida.visualize(dataset, job_id, load_summary(dataset), prompt, library)
-            self._succeed(job_id, result)
+            dataset, profiled_inline = self._ensure_dataset_ready(dataset)
+            summary, summary_cached = self._get_or_create_summary(dataset)
+            result = self.lida.visualize(dataset, job_id, summary, prompt, library)
+            self._succeed(
+                job_id,
+                {
+                    **result,
+                    "summary_cached": summary_cached,
+                    "profiled_inline": profiled_inline,
+                },
+            )
         except Exception as exc:
             self._fail(job_id, "LIDA visualization failed.", exc)
+
+    def _ensure_dataset_ready(self, dataset: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if dataset["status"] == "ready" and dataset.get("lida_path"):
+            return dataset, False
+
+        self.repo.update_dataset(dataset["id"], status="profiling", error=None)
+        profile = prepare_dataset(
+            Path(dataset["original_path"]),
+            dataset["id"],
+            self.settings,
+            sheet_name=dataset.get("selected_sheet"),
+        )
+        self.repo.update_dataset(
+            dataset["id"],
+            status="ready",
+            prepared_path=profile["prepared_path"],
+            lida_path=profile["lida_path"],
+            row_count=profile["row_count"],
+            column_count=profile["column_count"],
+            columns_json=to_json(profile["columns"]),
+            sample_rows_json=to_json(profile["sample_rows"]),
+            available_sheets_json=to_json(profile["available_sheets"]),
+            selected_sheet=profile["selected_sheet"],
+            error=None,
+        )
+        refreshed = self.repo.get_dataset(dataset["id"])
+        if not refreshed:
+            raise RuntimeError("Dataset disappeared while profiling.")
+        return refreshed, True
+
+    def _get_or_create_summary(self, dataset: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        if dataset.get("summary_json"):
+            return from_json(dataset["summary_json"], {}), True
+        if not dataset.get("lida_path"):
+            raise RuntimeError("Dataset is missing a prepared LIDA input file.")
+
+        self.repo.update_dataset(dataset["id"], summary_status="running")
+        summary = self.lida.summarize(Path(dataset["lida_path"]))
+        self.repo.update_dataset(dataset["id"], summary_status="succeeded", summary_json=to_json(summary))
+        return summary, False
 
     def _job_dataset(self, job_id: str) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         job = self.repo.get_job(job_id)
@@ -125,10 +151,11 @@ class JobRunner:
         self.repo.update_job(job_id, status="succeeded", progress=100, result_json=to_json(result), completed_at=utcnow(), error=None)
 
     def _fail(self, job_id: str, public_error: str, exc: Exception) -> None:
+        logger.exception("%s job_id=%s", public_error, job_id)
         self.repo.update_job(
             job_id,
             status="failed",
             progress=100,
-            error=f"{public_error} {exc}",
+            error=f"{public_error} {exc.__class__.__name__}: {exc}",
             completed_at=utcnow(),
         )

@@ -76,6 +76,22 @@ class Repository:
                 """
             )
 
+    def healthcheck(self) -> dict[str, Any]:
+        try:
+            with self._lock, self._conn:
+                self._conn.execute("CREATE TABLE IF NOT EXISTS db_healthcheck (id INTEGER PRIMARY KEY)")
+                self._conn.execute("INSERT INTO db_healthcheck DEFAULT VALUES")
+                self._conn.execute("DELETE FROM db_healthcheck")
+                self._conn.commit()
+            return {"ok": True, "path": str(self.db_path)}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "path": str(self.db_path),
+                "error_type": exc.__class__.__name__,
+                "error": str(exc),
+            }
+
     def create_dataset(self, row: dict[str, Any]) -> None:
         now = utcnow()
         payload = {
@@ -196,4 +212,3 @@ def from_json(value: str | None, default: Any) -> Any:
     if not value:
         return default
     return json.loads(value)
-

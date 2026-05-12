@@ -5,6 +5,10 @@ from pathlib import Path
 from typing import Literal
 
 
+os.environ.setdefault("MPLBACKEND", "Agg")
+os.environ.setdefault("MPLCONFIGDIR", str(Path("storage") / "matplotlib"))
+
+
 @dataclass
 class Settings:
     app_name: str = "QueryLens LIDA Service"

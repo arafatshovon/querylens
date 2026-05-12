@@ -5,15 +5,18 @@ from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 
 from .config import Settings, get_settings
 from .jobs import JobRunner
 from .lida_adapter import LidaAdapter
 from .repository import Repository, from_json
-from .schemas import DatasetResponse, GoalsRequest, JobResponse, UploadResponse, VisualizationRequest
+from .schemas import DatasetResponse, JobResponse, UploadResponse, VisualizationRequest
 from .storage import LocalStorage
+from dotenv import load_dotenv
+
+load_dotenv()
 
 
 def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | None = None) -> FastAPI:
@@ -31,8 +34,25 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
     app.state.runner = runner
 
     @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
+    def health() -> dict:
+        db = repo.healthcheck()
+        return {
+            "status": "ok" if db["ok"] else "degraded",
+            "database": db,
+        }
+
+    @app.get("/debug/lida-preflight")
+    def lida_preflight() -> dict:
+        try:
+            return {"status": "ok", **lida.preflight()}
+        except Exception as exc:
+            return {
+                "status": "failed",
+                "error_type": exc.__class__.__name__,
+                "error": str(exc),
+                "openai_api_key_loaded": bool(settings.openai_api_key),
+                "openai_model": settings.openai_model,
+            }
 
     @app.post("/datasets/upload", response_model=UploadResponse, status_code=202)
     async def upload_dataset(
@@ -74,39 +94,6 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
         dataset = require_dataset(dataset_id, owner_id, workspace_id)
         return dataset_response(dataset)
 
-    @app.post("/datasets/{dataset_id}/summary", response_model=JobResponse, status_code=202)
-    def create_summary(
-        dataset_id: str,
-        background_tasks: BackgroundTasks,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
-    ) -> JobResponse:
-        dataset = require_ready_dataset(dataset_id, owner_id, workspace_id)
-        job_id = runner.enqueue(background_tasks, "lida_summary", owner_id, workspace_id, dataset["id"], runner.summarize_dataset)
-        repo.update_dataset(dataset_id, summary_status="queued")
-        return job_response(require_job(job_id, owner_id, workspace_id))
-
-    @app.post("/datasets/{dataset_id}/goals", response_model=JobResponse, status_code=202)
-    def create_goals(
-        dataset_id: str,
-        request: GoalsRequest,
-        background_tasks: BackgroundTasks,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
-    ) -> JobResponse:
-        dataset = require_ready_dataset(dataset_id, owner_id, workspace_id)
-        if not dataset.get("summary_json"):
-            raise HTTPException(status_code=409, detail="Generate a dataset summary before requesting goals.")
-        job_id = runner.enqueue(
-            background_tasks,
-            "lida_goals",
-            owner_id,
-            workspace_id,
-            dataset["id"],
-            lambda created_job_id: runner.generate_goals(created_job_id, request.n),
-        )
-        return job_response(require_job(job_id, owner_id, workspace_id))
-
     @app.post("/datasets/{dataset_id}/visualizations", response_model=JobResponse, status_code=202)
     def create_visualization(
         dataset_id: str,
@@ -115,16 +102,14 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
         owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
         workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
     ) -> JobResponse:
-        dataset = require_ready_dataset(dataset_id, owner_id, workspace_id)
-        if not dataset.get("summary_json"):
-            raise HTTPException(status_code=409, detail="Generate a dataset summary before requesting visualizations.")
+        dataset = require_dataset(dataset_id, owner_id, workspace_id)
         job_id = runner.enqueue(
             background_tasks,
             "lida_visualization",
             owner_id,
             workspace_id,
             dataset["id"],
-            lambda created_job_id: runner.visualize(created_job_id, request.prompt, request.library),
+            lambda created_job_id: runner.visualize_with_pipeline(created_job_id, request.prompt, request.library),
         )
         return job_response(require_job(job_id, owner_id, workspace_id))
 
@@ -154,12 +139,6 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
         dataset = repo.get_dataset(dataset_id)
         if not dataset or dataset["owner_id"] != owner_id or dataset["workspace_id"] != workspace_id:
             raise HTTPException(status_code=404, detail="Dataset not found.")
-        return dataset
-
-    def require_ready_dataset(dataset_id: str, owner_id: str, workspace_id: str) -> dict:
-        dataset = require_dataset(dataset_id, owner_id, workspace_id)
-        if dataset["status"] != "ready":
-            raise HTTPException(status_code=409, detail=f"Dataset is not ready. Current status: {dataset['status']}.")
         return dataset
 
     def require_job(job_id: str, owner_id: str, workspace_id: str) -> dict:
@@ -207,4 +186,3 @@ def job_response(job: dict) -> JobResponse:
 
 
 app = create_app()
-

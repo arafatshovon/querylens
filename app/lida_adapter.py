@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import base64
-import json
+import os
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import pandas as pd
 from fastapi.encoders import jsonable_encoder
 
 from .config import Settings
@@ -28,11 +29,6 @@ class LidaAdapter:
         )
         return jsonable_encoder(summary)
 
-    def goals(self, summary: dict[str, Any], n: int) -> list[dict[str, Any]]:
-        manager, config = self._manager()
-        goals = manager.goals(summary, n=n, textgen_config=config)
-        return [jsonable_encoder(goal) for goal in goals]
-
     def visualize(
         self,
         dataset: dict[str, Any],
@@ -44,6 +40,8 @@ class LidaAdapter:
         from lida.datamodel import Goal
 
         manager, config = self._manager()
+        manager.data = pd.read_csv(dataset["lida_path"])
+        summary = self._as_lida_summary(summary)
         goal = Goal(
             question=prompt,
             visualization=f"Create the clearest useful chart that answers this business question: {prompt}",
@@ -118,6 +116,12 @@ class LidaAdapter:
     def _manager(self) -> tuple[Any, Any]:
         if not self.settings.openai_api_key:
             raise RuntimeError("OPENAI_API_KEY is required for LIDA generation.")
+        self._require_ready_preflight()
+        os.environ.setdefault("MPLBACKEND", "Agg")
+        os.environ.setdefault("MPLCONFIGDIR", str(self.settings.storage_dir / "matplotlib"))
+        import matplotlib
+
+        matplotlib.use("Agg", force=True)
         from lida import Manager, TextGenerationConfig, llm
 
         text_gen = llm(provider="openai", api_key=self.settings.openai_api_key)
@@ -129,9 +133,65 @@ class LidaAdapter:
         )
         return Manager(text_gen=text_gen), config
 
+    def preflight(self) -> dict[str, Any]:
+        import tiktoken
 
-def load_summary(dataset: dict[str, Any]) -> dict[str, Any]:
-    if not dataset.get("summary_json"):
-        raise RuntimeError("Generate a dataset summary before requesting this operation.")
-    return json.loads(dataset["summary_json"])
+        encoding = tiktoken.get_encoding("cl100k_base")
+        dns = self._check_openai_dns()
+        return {
+            "openai_api_key_loaded": bool(self.settings.openai_api_key),
+            "openai_model": self.settings.openai_model,
+            "tiktoken_encoding": encoding.name,
+            "openai_dns": dns,
+            "matplotlib_backend": self._matplotlib_backend(),
+        }
 
+    def _matplotlib_backend(self) -> str:
+        try:
+            import matplotlib
+
+            return matplotlib.get_backend()
+        except Exception as exc:
+            return f"unavailable: {exc.__class__.__name__}: {exc}"
+
+    def _require_ready_preflight(self) -> None:
+        result = self.preflight()
+        dns = result["openai_dns"]
+        if not dns["ok"]:
+            raise RuntimeError(
+                "OpenAI DNS lookup failed for api.openai.com. "
+                f"{dns['error_type']}: {dns['error']}. "
+                "Fix local DNS/network/proxy settings before running LIDA visualization."
+            )
+
+    def _check_openai_dns(self) -> dict[str, Any]:
+        import socket
+
+        try:
+            resolved = socket.getaddrinfo("api.openai.com", 443)
+            return {
+                "ok": True,
+                "host": "api.openai.com",
+                "resolved_address": resolved[0][4][0] if resolved else None,
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "host": "api.openai.com",
+                "error_type": exc.__class__.__name__,
+                "error": str(exc),
+            }
+
+    def _as_lida_summary(self, summary: Any) -> Any:
+        if not isinstance(summary, dict):
+            return summary
+
+        from lida.datamodel import Summary
+
+        return Summary(
+            name=summary.get("name") or summary.get("file_name") or "dataset",
+            file_name=summary.get("file_name") or "data.csv",
+            dataset_description=summary.get("dataset_description") or "",
+            field_names=summary.get("field_names") or [field.get("column") for field in summary.get("fields", [])],
+            fields=summary.get("fields") or [],
+        )
