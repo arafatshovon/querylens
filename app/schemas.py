@@ -60,3 +60,8 @@ class VisualizationRequest(BaseModel):
     library: str | None = None
 
 
+class SmartGoalOutput(BaseModel):
+    question: str = Field(..., min_length=1)
+    visualization: str = Field(..., min_length=1)
+    rationale: str = Field(..., min_length=1)
+

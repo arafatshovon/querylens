@@ -10,6 +10,7 @@ import pandas as pd
 from fastapi.encoders import jsonable_encoder
 
 from .config import Settings
+from .goal_generation import generate_smart_goal
 from .repository import Repository, to_json
 from .storage import LocalStorage
 
@@ -37,15 +38,14 @@ class LidaAdapter:
         prompt: str,
         library: str | None = None,
     ) -> dict[str, Any]:
-        from lida.datamodel import Goal
-
         manager, config = self._manager()
         manager.data = pd.read_csv(dataset["lida_path"])
         summary = self._as_lida_summary(summary)
-        goal = Goal(
-            question=prompt,
-            visualization=f"Create the clearest useful chart that answers this business question: {prompt}",
-            rationale="The chart should focus on the most relevant columns and make the answer easy to compare.",
+        goal, goal_source, goal_error = generate_smart_goal(
+            user_prompt=prompt,
+            summary=summary,
+            text_gen=manager.text_gen,
+            model=self.settings.openai_model,
         )
         charts = manager.visualize(
             summary=summary,
@@ -64,6 +64,8 @@ class LidaAdapter:
         return {
             "prompt": prompt,
             "goal": jsonable_encoder(goal),
+            "goal_source": goal_source,
+            "goal_error": goal_error,
             "charts": artifacts,
         }
 
