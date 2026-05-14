@@ -3,7 +3,7 @@
 
 ## LIDA Service
 
-FastAPI service for uploading CSV/XLSX datasets and generating LIDA chart artifacts through a single async visualization job.
+FastAPI service for uploading CSV/XLSX datasets and generating LIDA chart artifacts through chat-style async visualization jobs.
 
 ### Run locally
 
@@ -14,10 +14,34 @@ uvicorn app.main:app --reload
 
 Set `OPENAI_API_KEY` in `.env` before calling the visualization endpoint.
 
+### Run with Docker
+
+```bash
+docker compose up --build
+```
+
+The compose stack starts:
+
+- `api`: FastAPI app on `http://127.0.0.1:8000`
+- `postgres`: PostgreSQL 16 for metadata
+- `querylens_storage`: Docker volume for uploads, prepared files, and generated chart artifacts
+
+The app uses this database URL in Docker:
+
+```text
+postgresql+psycopg://querylens:querylens@postgres:5432/querylens
+```
+
 ### Main endpoints
 
 - `POST /datasets/upload` uploads a CSV/XLSX file and starts a profiling job.
 - `GET /datasets/{dataset_id}` returns schema, inferred profiles, sample rows, and status.
+- `POST /chat-sessions` creates a chat session for a dataset.
+- `GET /chat-sessions` lists previous chat sessions for the current `X-User-Id` / `X-Workspace-Id`.
+- `GET /chat-sessions/{chat_session_id}` returns dataset metadata, message history, and linked artifacts.
+- `POST /chat-sessions/{chat_session_id}/messages` adds a user question and starts an async visualization job.
 - `POST /datasets/{dataset_id}/visualizations` starts the full graph pipeline from a user prompt. The job profiles the dataset if needed, creates or reuses the cached LIDA summary, builds a prompt-based goal, and generates chart artifacts.
 - `GET /jobs/{job_id}` returns job status/result.
 - `GET /artifacts/{artifact_id}` serves generated chart images.
+
+The direct dataset visualization endpoint is kept for compatibility. New UI work should use the chat-session message endpoint.

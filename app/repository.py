@@ -1,93 +1,149 @@
 from __future__ import annotations
 
 import json
-import sqlite3
-import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
+
+from sqlalchemy import (
+    Column,
+    DateTime,
+    Index,
+    Integer,
+    MetaData,
+    String,
+    Table,
+    Text,
+    create_engine,
+    delete,
+    insert,
+    select,
+    update,
+)
+from sqlalchemy.engine import Engine
 
 
-def utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat()
+metadata = MetaData()
+
+
+datasets = Table(
+    "datasets",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("owner_id", String, nullable=False),
+    Column("workspace_id", String, nullable=False),
+    Column("chat_session_id", String, nullable=True),
+    Column("filename", String, nullable=False),
+    Column("original_path", Text, nullable=False),
+    Column("prepared_path", Text, nullable=True),
+    Column("lida_path", Text, nullable=True),
+    Column("status", String, nullable=False),
+    Column("summary_status", String, nullable=True),
+    Column("summary_json", Text, nullable=True),
+    Column("row_count", Integer, nullable=True),
+    Column("column_count", Integer, nullable=True),
+    Column("columns_json", Text, nullable=False, default="[]"),
+    Column("sample_rows_json", Text, nullable=False, default="[]"),
+    Column("available_sheets_json", Text, nullable=False, default="[]"),
+    Column("selected_sheet", String, nullable=True),
+    Column("error", Text, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+chat_sessions = Table(
+    "chat_sessions",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("owner_id", String, nullable=False),
+    Column("workspace_id", String, nullable=False),
+    Column("dataset_id", String, nullable=False),
+    Column("title", String, nullable=False),
+    Column("status", String, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("last_message_at", DateTime(timezone=True), nullable=False),
+    Index("ix_chat_sessions_owner_workspace_last_message", "owner_id", "workspace_id", "last_message_at"),
+)
+
+chat_messages = Table(
+    "chat_messages",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("chat_session_id", String, nullable=False),
+    Column("owner_id", String, nullable=False),
+    Column("workspace_id", String, nullable=False),
+    Column("role", String, nullable=False),
+    Column("content", Text, nullable=False),
+    Column("job_id", String, nullable=True),
+    Column("metadata_json", Text, nullable=False, default="{}"),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Index("ix_chat_messages_session_created", "chat_session_id", "created_at"),
+)
+
+jobs = Table(
+    "jobs",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("dataset_id", String, nullable=True),
+    Column("chat_session_id", String, nullable=True),
+    Column("user_message_id", String, nullable=True),
+    Column("assistant_message_id", String, nullable=True),
+    Column("owner_id", String, nullable=False),
+    Column("workspace_id", String, nullable=False),
+    Column("job_type", String, nullable=False),
+    Column("status", String, nullable=False),
+    Column("progress", Integer, nullable=False, default=0),
+    Column("result_json", Text, nullable=True),
+    Column("error", Text, nullable=True),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+    Column("started_at", DateTime(timezone=True), nullable=True),
+    Column("completed_at", DateTime(timezone=True), nullable=True),
+    Index("ix_jobs_chat_session_created", "chat_session_id", "created_at"),
+)
+
+artifacts = Table(
+    "artifacts",
+    metadata,
+    Column("id", String, primary_key=True),
+    Column("dataset_id", String, nullable=False),
+    Column("job_id", String, nullable=False),
+    Column("chat_session_id", String, nullable=True),
+    Column("message_id", String, nullable=True),
+    Column("owner_id", String, nullable=False),
+    Column("workspace_id", String, nullable=False),
+    Column("artifact_type", String, nullable=False, default="chart"),
+    Column("path", Text, nullable=False),
+    Column("mime_type", String, nullable=False),
+    Column("metadata_json", Text, nullable=False, default="{}"),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Index("ix_artifacts_chat_message", "chat_session_id", "message_id"),
+)
+
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
 
 
 class Repository:
-    def __init__(self, db_path: Path):
-        self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._lock = threading.RLock()
+    def __init__(self, database_url: str | Path):
+        self.database_url = self._normalize_url(database_url)
+        self.engine = create_engine(self.database_url, future=True)
 
     def init_db(self) -> None:
-        with self._lock, self._conn:
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS datasets (
-                    id TEXT PRIMARY KEY,
-                    owner_id TEXT NOT NULL,
-                    workspace_id TEXT NOT NULL,
-                    filename TEXT NOT NULL,
-                    original_path TEXT NOT NULL,
-                    prepared_path TEXT,
-                    lida_path TEXT,
-                    status TEXT NOT NULL,
-                    summary_status TEXT,
-                    summary_json TEXT,
-                    row_count INTEGER,
-                    column_count INTEGER,
-                    columns_json TEXT NOT NULL DEFAULT '[]',
-                    sample_rows_json TEXT NOT NULL DEFAULT '[]',
-                    available_sheets_json TEXT NOT NULL DEFAULT '[]',
-                    selected_sheet TEXT,
-                    error TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS jobs (
-                    id TEXT PRIMARY KEY,
-                    dataset_id TEXT,
-                    owner_id TEXT NOT NULL,
-                    workspace_id TEXT NOT NULL,
-                    job_type TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    progress INTEGER NOT NULL DEFAULT 0,
-                    result_json TEXT,
-                    error TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    started_at TEXT,
-                    completed_at TEXT
-                );
-
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    id TEXT PRIMARY KEY,
-                    dataset_id TEXT NOT NULL,
-                    job_id TEXT NOT NULL,
-                    owner_id TEXT NOT NULL,
-                    workspace_id TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    mime_type TEXT NOT NULL,
-                    metadata_json TEXT NOT NULL DEFAULT '{}',
-                    created_at TEXT NOT NULL
-                );
-                """
-            )
+        metadata.create_all(self.engine)
 
     def healthcheck(self) -> dict[str, Any]:
         try:
-            with self._lock, self._conn:
-                self._conn.execute("CREATE TABLE IF NOT EXISTS db_healthcheck (id INTEGER PRIMARY KEY)")
-                self._conn.execute("INSERT INTO db_healthcheck DEFAULT VALUES")
-                self._conn.execute("DELETE FROM db_healthcheck")
-                self._conn.commit()
-            return {"ok": True, "path": str(self.db_path)}
+            with self.engine.begin() as conn:
+                conn.execute(select(1))
+            return {"ok": True, "database_url": self._safe_database_url()}
         except Exception as exc:
             return {
                 "ok": False,
-                "path": str(self.db_path),
+                "database_url": self._safe_database_url(),
                 "error_type": exc.__class__.__name__,
                 "error": str(exc),
             }
@@ -107,37 +163,75 @@ class Repository:
             "row_count": None,
             "column_count": None,
             "selected_sheet": None,
+            "chat_session_id": None,
             "error": None,
             **row,
         }
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO datasets (
-                    id, owner_id, workspace_id, filename, original_path, prepared_path,
-                    lida_path, status, summary_status, summary_json, row_count,
-                    column_count, columns_json, sample_rows_json, available_sheets_json,
-                    selected_sheet, error, created_at, updated_at
-                ) VALUES (
-                    :id, :owner_id, :workspace_id, :filename, :original_path, :prepared_path,
-                    :lida_path, :status, :summary_status, :summary_json, :row_count,
-                    :column_count, :columns_json, :sample_rows_json, :available_sheets_json,
-                    :selected_sheet, :error, :created_at, :updated_at
-                )
-                """,
-                payload,
-            )
+        self._insert(datasets, payload)
 
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
-        return self._fetch_one("SELECT * FROM datasets WHERE id = ?", (dataset_id,))
+        return self._fetch_one(select(datasets).where(datasets.c.id == dataset_id))
 
     def update_dataset(self, dataset_id: str, **fields: Any) -> None:
-        self._update("datasets", dataset_id, fields)
+        self._update(datasets, dataset_id, fields)
+
+    def create_chat_session(self, row: dict[str, Any]) -> None:
+        now = utcnow()
+        payload = {
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+            "last_message_at": now,
+            **row,
+        }
+        self._insert(chat_sessions, payload)
+
+    def list_chat_sessions(self, owner_id: str, workspace_id: str) -> list[dict[str, Any]]:
+        stmt = (
+            select(chat_sessions)
+            .where(chat_sessions.c.owner_id == owner_id, chat_sessions.c.workspace_id == workspace_id)
+            .order_by(chat_sessions.c.last_message_at.desc())
+        )
+        return self._fetch_all(stmt)
+
+    def get_chat_session(self, chat_session_id: str) -> dict[str, Any] | None:
+        return self._fetch_one(select(chat_sessions).where(chat_sessions.c.id == chat_session_id))
+
+    def update_chat_session(self, chat_session_id: str, **fields: Any) -> None:
+        self._update(chat_sessions, chat_session_id, fields)
+
+    def touch_chat_session(self, chat_session_id: str) -> None:
+        now = utcnow()
+        self.update_chat_session(chat_session_id, last_message_at=now)
+
+    def create_chat_message(self, row: dict[str, Any]) -> None:
+        payload = {
+            "metadata_json": "{}",
+            "created_at": utcnow(),
+            **row,
+        }
+        self._insert(chat_messages, payload)
+
+    def get_chat_message(self, message_id: str) -> dict[str, Any] | None:
+        return self._fetch_one(select(chat_messages).where(chat_messages.c.id == message_id))
+
+    def update_chat_message(self, message_id: str, **fields: Any) -> None:
+        if not fields:
+            return
+        with self.engine.begin() as conn:
+            conn.execute(update(chat_messages).where(chat_messages.c.id == message_id).values(**fields))
+
+    def list_chat_messages(self, chat_session_id: str) -> list[dict[str, Any]]:
+        stmt = select(chat_messages).where(chat_messages.c.chat_session_id == chat_session_id).order_by(chat_messages.c.created_at)
+        return self._fetch_all(stmt)
 
     def create_job(self, row: dict[str, Any]) -> None:
         now = utcnow()
         payload = {
             "dataset_id": None,
+            "chat_session_id": None,
+            "user_message_id": None,
+            "assistant_message_id": None,
             "status": "queued",
             "progress": 0,
             "result_json": None,
@@ -148,60 +242,80 @@ class Repository:
             "completed_at": None,
             **row,
         }
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO jobs (
-                    id, dataset_id, owner_id, workspace_id, job_type, status,
-                    progress, result_json, error, created_at, updated_at,
-                    started_at, completed_at
-                ) VALUES (
-                    :id, :dataset_id, :owner_id, :workspace_id, :job_type, :status,
-                    :progress, :result_json, :error, :created_at, :updated_at,
-                    :started_at, :completed_at
-                )
-                """,
-                payload,
-            )
+        self._insert(jobs, payload)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
-        return self._fetch_one("SELECT * FROM jobs WHERE id = ?", (job_id,))
+        return self._fetch_one(select(jobs).where(jobs.c.id == job_id))
 
     def update_job(self, job_id: str, **fields: Any) -> None:
-        self._update("jobs", job_id, fields)
+        self._update(jobs, job_id, fields)
 
     def create_artifact(self, row: dict[str, Any]) -> None:
-        payload = {"metadata_json": "{}", "created_at": utcnow(), **row}
-        with self._lock, self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO artifacts (
-                    id, dataset_id, job_id, owner_id, workspace_id, path,
-                    mime_type, metadata_json, created_at
-                ) VALUES (
-                    :id, :dataset_id, :job_id, :owner_id, :workspace_id, :path,
-                    :mime_type, :metadata_json, :created_at
-                )
-                """,
-                payload,
-            )
+        job = self.get_job(row["job_id"])
+        payload = {
+            "metadata_json": "{}",
+            "created_at": utcnow(),
+            "chat_session_id": job.get("chat_session_id") if job else None,
+            "message_id": job.get("assistant_message_id") if job else None,
+            "artifact_type": "chart",
+            **row,
+        }
+        self._insert(artifacts, payload)
 
     def get_artifact(self, artifact_id: str) -> dict[str, Any] | None:
-        return self._fetch_one("SELECT * FROM artifacts WHERE id = ?", (artifact_id,))
+        return self._fetch_one(select(artifacts).where(artifacts.c.id == artifact_id))
 
-    def _fetch_one(self, sql: str, params: tuple[Any, ...]) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(sql, params).fetchone()
-        return dict(row) if row else None
+    def list_artifacts_for_message(self, message_id: str) -> list[dict[str, Any]]:
+        return self._fetch_all(select(artifacts).where(artifacts.c.message_id == message_id).order_by(artifacts.c.created_at))
 
-    def _update(self, table: str, row_id: str, fields: dict[str, Any]) -> None:
+    def update_artifacts_for_job(self, job_id: str, **fields: Any) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(update(artifacts).where(artifacts.c.job_id == job_id).values(**fields))
+
+    def _insert(self, table: Table, payload: dict[str, Any]) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(insert(table).values(**payload))
+
+    def _fetch_one(self, stmt: Any) -> dict[str, Any] | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(stmt).mappings().first()
+        return self._row_to_dict(row) if row else None
+
+    def _fetch_all(self, stmt: Any) -> list[dict[str, Any]]:
+        with self.engine.begin() as conn:
+            rows = conn.execute(stmt).mappings().all()
+        return [self._row_to_dict(row) for row in rows]
+
+    def _update(self, table: Table, row_id: str, fields: dict[str, Any]) -> None:
         if not fields:
             return
         fields["updated_at"] = utcnow()
-        assignments = ", ".join(f"{key} = :{key}" for key in fields)
-        payload = {**fields, "id": row_id}
-        with self._lock, self._conn:
-            self._conn.execute(f"UPDATE {table} SET {assignments} WHERE id = :id", payload)
+        with self.engine.begin() as conn:
+            conn.execute(update(table).where(table.c.id == row_id).values(**fields))
+
+    def _row_to_dict(self, row: Any) -> dict[str, Any]:
+        result = dict(row)
+        for key, value in list(result.items()):
+            if isinstance(value, datetime):
+                result[key] = value.isoformat()
+        return result
+
+    def _normalize_url(self, database_url: str | Path) -> str:
+        value = str(database_url)
+        if "://" in value:
+            parsed = urlparse(value)
+            if parsed.scheme == "sqlite" and parsed.path and parsed.path != "/:memory:":
+                Path(parsed.path).parent.mkdir(parents=True, exist_ok=True)
+            return value
+        path = Path(value)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return f"sqlite:///{path}"
+
+    def _safe_database_url(self) -> str:
+        if "@" not in self.database_url:
+            return self.database_url
+        scheme, rest = self.database_url.split("://", 1)
+        return f"{scheme}://***@{rest.split('@', 1)[1]}"
 
 
 def to_json(value: Any) -> str:

@@ -12,7 +12,17 @@ from .config import Settings, get_settings
 from .jobs import JobRunner
 from .lida_adapter import LidaAdapter
 from .repository import Repository, from_json
-from .schemas import DatasetResponse, JobResponse, UploadResponse, VisualizationRequest
+from .schemas import (
+    ChatMessageCreate,
+    ChatMessageResponse,
+    ChatSessionCreate,
+    ChatSessionDetail,
+    ChatSessionSummary,
+    DatasetResponse,
+    JobResponse,
+    UploadResponse,
+    VisualizationRequest,
+)
 from .storage import LocalStorage
 from dotenv import load_dotenv
 
@@ -21,7 +31,7 @@ load_dotenv()
 
 def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | None = None) -> FastAPI:
     settings = settings or get_settings()
-    repo = Repository(settings.sqlite_path)
+    repo = Repository(settings.database_url or settings.sqlite_path)
     repo.init_db()
     storage = LocalStorage(settings)
     lida = lida_adapter or LidaAdapter(settings, storage, repo)
@@ -94,6 +104,84 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
         dataset = require_dataset(dataset_id, owner_id, workspace_id)
         return dataset_response(dataset)
 
+    @app.post("/chat-sessions", response_model=ChatSessionSummary, status_code=201)
+    def create_chat_session(
+        request: ChatSessionCreate,
+        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
+        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+    ) -> ChatSessionSummary:
+        dataset = require_dataset(request.dataset_id, owner_id, workspace_id)
+        chat_session_id = uuid4().hex
+        title = request.title or dataset["filename"]
+        repo.create_chat_session(
+            {
+                "id": chat_session_id,
+                "owner_id": owner_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset["id"],
+                "title": title,
+            }
+        )
+        return chat_session_response(require_chat_session(chat_session_id, owner_id, workspace_id))
+
+    @app.get("/chat-sessions", response_model=list[ChatSessionSummary])
+    def list_chat_sessions(
+        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
+        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+    ) -> list[ChatSessionSummary]:
+        return [chat_session_response(row) for row in repo.list_chat_sessions(owner_id, workspace_id)]
+
+    @app.get("/chat-sessions/{chat_session_id}", response_model=ChatSessionDetail)
+    def get_chat_session(
+        chat_session_id: str,
+        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
+        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+    ) -> ChatSessionDetail:
+        session = require_chat_session(chat_session_id, owner_id, workspace_id)
+        dataset = require_dataset(session["dataset_id"], owner_id, workspace_id)
+        messages = [chat_message_response(message, repo) for message in repo.list_chat_messages(chat_session_id)]
+        return ChatSessionDetail(
+            **chat_session_response(session).model_dump(),
+            dataset=dataset_response(dataset),
+            messages=messages,
+        )
+
+    @app.post("/chat-sessions/{chat_session_id}/messages", response_model=JobResponse, status_code=202)
+    def create_chat_message(
+        chat_session_id: str,
+        request: ChatMessageCreate,
+        background_tasks: BackgroundTasks,
+        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
+        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+    ) -> JobResponse:
+        session = require_chat_session(chat_session_id, owner_id, workspace_id)
+        user_message_id = uuid4().hex
+        repo.create_chat_message(
+            {
+                "id": user_message_id,
+                "chat_session_id": chat_session_id,
+                "owner_id": owner_id,
+                "workspace_id": workspace_id,
+                "role": "user",
+                "content": request.prompt,
+                "job_id": None,
+                "metadata_json": "{}",
+            }
+        )
+        job_id = runner.enqueue(
+            background_tasks,
+            "lida_visualization",
+            owner_id,
+            workspace_id,
+            session["dataset_id"],
+            lambda created_job_id: runner.visualize_with_pipeline(created_job_id, request.prompt, request.library),
+            chat_session_id=chat_session_id,
+            user_message_id=user_message_id,
+        )
+        repo.update_chat_message(user_message_id, job_id=job_id)
+        repo.touch_chat_session(chat_session_id)
+        return job_response(require_job(job_id, owner_id, workspace_id))
+
     @app.post("/datasets/{dataset_id}/visualizations", response_model=JobResponse, status_code=202)
     def create_visualization(
         dataset_id: str,
@@ -141,6 +229,12 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
             raise HTTPException(status_code=404, detail="Dataset not found.")
         return dataset
 
+    def require_chat_session(chat_session_id: str, owner_id: str, workspace_id: str) -> dict:
+        session = repo.get_chat_session(chat_session_id)
+        if not session or session["owner_id"] != owner_id or session["workspace_id"] != workspace_id:
+            raise HTTPException(status_code=404, detail="Chat session not found.")
+        return session
+
     def require_job(job_id: str, owner_id: str, workspace_id: str) -> dict:
         job = repo.get_job(job_id)
         if not job or job["owner_id"] != owner_id or job["workspace_id"] != workspace_id:
@@ -166,6 +260,46 @@ def dataset_response(dataset: dict) -> DatasetResponse:
         created_at=dataset["created_at"],
         updated_at=dataset["updated_at"],
     )
+
+
+def chat_session_response(session: dict) -> ChatSessionSummary:
+    return ChatSessionSummary(
+        chat_session_id=session["id"],
+        dataset_id=session["dataset_id"],
+        title=session["title"],
+        status=session["status"],
+        created_at=session["created_at"],
+        updated_at=session["updated_at"],
+        last_message_at=session["last_message_at"],
+    )
+
+
+def chat_message_response(message: dict, repo: Repository) -> ChatMessageResponse:
+    artifacts = repo_artifacts_for_message(message, repo)
+    return ChatMessageResponse(
+        message_id=message["id"],
+        chat_session_id=message["chat_session_id"],
+        role=message["role"],
+        content=message["content"],
+        job_id=message["job_id"],
+        metadata=from_json(message["metadata_json"], {}),
+        artifacts=artifacts,
+        created_at=message["created_at"],
+    )
+
+
+def repo_artifacts_for_message(message: dict, repo: Repository) -> list[dict]:
+    return [
+        {
+            "artifact_id": artifact["id"],
+            "image_url": f"/artifacts/{artifact['id']}",
+            "artifact_type": artifact["artifact_type"],
+            "mime_type": artifact["mime_type"],
+            "metadata": from_json(artifact["metadata_json"], {}),
+            "created_at": artifact["created_at"],
+        }
+        for artifact in repo.list_artifacts_for_message(message["id"])
+    ]
 
 
 def job_response(job: dict) -> JobResponse:

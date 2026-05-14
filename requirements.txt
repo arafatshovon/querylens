@@ -10,3 +10,5 @@ python-multipart
 pytest
 httpx
 tiktoken
+sqlalchemy
+psycopg[binary]

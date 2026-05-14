@@ -14,6 +14,7 @@ class Settings:
     app_name: str = "QueryLens LIDA Service"
     storage_dir: Path = Path("storage")
     sqlite_path: Path = Path("storage/querylens.db")
+    database_url: str | None = None
     max_upload_bytes: int = 100 * 1024 * 1024
     sample_rows: int = 50
     max_lida_rows: int = 5000
@@ -26,10 +27,14 @@ class Settings:
 @lru_cache
 def get_settings() -> Settings:
     storage_dir = Path(os.getenv("STORAGE_DIR", "storage"))
+    database_url = os.getenv("DATABASE_URL")
+    if database_url and "://" not in database_url:
+        database_url = None
     return Settings(
         app_name=os.getenv("APP_NAME", "QueryLens LIDA Service"),
         storage_dir=storage_dir,
         sqlite_path=Path(os.getenv("SQLITE_PATH", str(storage_dir / "querylens.db"))),
+        database_url=database_url,
         max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))),
         sample_rows=int(os.getenv("SAMPLE_ROWS", "50")),
         max_lida_rows=int(os.getenv("MAX_LIDA_ROWS", "5000")),

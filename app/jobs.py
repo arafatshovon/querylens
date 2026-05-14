@@ -30,12 +30,16 @@ class JobRunner:
         workspace_id: str,
         dataset_id: str | None,
         handler: Callable[[str], None],
+        chat_session_id: str | None = None,
+        user_message_id: str | None = None,
     ) -> str:
         job_id = uuid4().hex
         self.repo.create_job(
             {
                 "id": job_id,
                 "dataset_id": dataset_id,
+                "chat_session_id": chat_session_id,
+                "user_message_id": user_message_id,
                 "owner_id": owner_id,
                 "workspace_id": workspace_id,
                 "job_type": job_type,
@@ -88,6 +92,7 @@ class JobRunner:
             dataset, profiled_inline = self._ensure_dataset_ready(dataset)
             summary, summary_cached = self._get_or_create_summary(dataset)
             result = self.lida.visualize(dataset, job_id, summary, prompt, library)
+            result = self._persist_chat_assistant_message(job, result, prompt)
             self._succeed(
                 job_id,
                 {
@@ -98,6 +103,40 @@ class JobRunner:
             )
         except Exception as exc:
             self._fail(job_id, "LIDA visualization failed.", exc)
+
+    def _persist_chat_assistant_message(self, job: dict[str, Any], result: dict[str, Any], prompt: str) -> dict[str, Any]:
+        if not job.get("chat_session_id"):
+            return result
+
+        assistant_message_id = uuid4().hex
+        content = f"Generated visualization for: {prompt}"
+        metadata = {
+            "prompt": prompt,
+            "goal": result.get("goal"),
+            "goal_source": result.get("goal_source"),
+            "goal_error": result.get("goal_error"),
+            "charts": result.get("charts", []),
+        }
+        self.repo.create_chat_message(
+            {
+                "id": assistant_message_id,
+                "chat_session_id": job["chat_session_id"],
+                "owner_id": job["owner_id"],
+                "workspace_id": job["workspace_id"],
+                "role": "assistant",
+                "content": content,
+                "job_id": job["id"],
+                "metadata_json": to_json(metadata),
+            }
+        )
+        self.repo.update_artifacts_for_job(
+            job["id"],
+            chat_session_id=job["chat_session_id"],
+            message_id=assistant_message_id,
+        )
+        self.repo.update_job(job["id"], assistant_message_id=assistant_message_id)
+        self.repo.touch_chat_session(job["chat_session_id"])
+        return {**result, "assistant_message_id": assistant_message_id}
 
     def _ensure_dataset_ready(self, dataset: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         if dataset["status"] == "ready" and dataset.get("lida_path"):

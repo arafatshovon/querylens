@@ -60,8 +60,43 @@ class VisualizationRequest(BaseModel):
     library: str | None = None
 
 
+class ChatSessionCreate(BaseModel):
+    dataset_id: str
+    title: str | None = None
+
+
+class ChatSessionSummary(BaseModel):
+    chat_session_id: str
+    dataset_id: str
+    title: str
+    status: str
+    created_at: datetime
+    updated_at: datetime
+    last_message_at: datetime
+
+
+class ChatMessageResponse(BaseModel):
+    message_id: str
+    chat_session_id: str
+    role: str
+    content: str
+    job_id: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    artifacts: list[dict[str, Any]] = Field(default_factory=list)
+    created_at: datetime
+
+
+class ChatSessionDetail(ChatSessionSummary):
+    dataset: DatasetResponse
+    messages: list[ChatMessageResponse] = Field(default_factory=list)
+
+
+class ChatMessageCreate(BaseModel):
+    prompt: str = Field(..., min_length=3)
+    library: str | None = None
+
+
 class SmartGoalOutput(BaseModel):
     question: str = Field(..., min_length=1)
     visualization: str = Field(..., min_length=1)
     rationale: str = Field(..., min_length=1)
-
