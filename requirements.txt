@@ -12,3 +12,4 @@ httpx
 tiktoken
 sqlalchemy
 psycopg[binary]
+pandasai-litellm
