@@ -131,7 +131,7 @@ class LidaAdapter:
             n=1,
             temperature=0.5,
             model=self.settings.openai_model,
-            use_cache=True,
+            use_cache=False,
         )
         return Manager(text_gen=text_gen), config
 

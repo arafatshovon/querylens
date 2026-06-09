@@ -20,10 +20,12 @@ class Settings:
     max_lida_rows: int = 5000
     lida_timeout_seconds: int = 120
     openai_api_key: str | None = None
-    openai_model: str = "gpt-4o-mini"
+    openai_model: str = "gpt-4.1-mini"
     lida_library: Literal["seaborn", "matplotlib", "plotly"] = "seaborn"
     pandasai_model: str = "gpt-4.1-mini"
-    pandasai_temperature: float = 0.3
+    pandasai_temperature: float = 0.7
+    pandasai_max_retries: int = 3
+    pandasai_verbose: bool = False
     dataframe_preview_rows: int = 20
 
 
@@ -47,5 +49,7 @@ def get_settings() -> Settings:
         lida_library=os.getenv("LIDA_LIBRARY", "seaborn"),  # type: ignore[arg-type]
         pandasai_model=os.getenv("PANDASAI_MODEL", "gpt-4.1-mini"),
         pandasai_temperature=float(os.getenv("PANDASAI_TEMPERATURE", "0.3")),
+        pandasai_max_retries=int(os.getenv("PANDASAI_MAX_RETRIES", "1")),
+        pandasai_verbose=os.getenv("PANDASAI_VERBOSE", "false").lower() == "true",
         dataframe_preview_rows=int(os.getenv("DATAFRAME_PREVIEW_ROWS", "20")),
     )

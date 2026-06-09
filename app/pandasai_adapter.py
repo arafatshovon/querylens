@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,9 @@ from fastapi.encoders import jsonable_encoder
 from .config import Settings
 from .repository import Repository, to_json
 from .storage import LocalStorage
+
+
+logger = logging.getLogger(__name__)
 
 
 class PandasAIAdapter:
@@ -46,12 +50,78 @@ class PandasAIAdapter:
             {
                 "llm": llm,
                 "temperature": self.settings.pandasai_temperature,
+                "max_retries": self.settings.pandasai_max_retries,
+                "verbose": self.settings.pandasai_verbose,
+                "save_logs": True,
             }
         )
         df = pai.read_csv(data_path)
-        response = df.chat(prompt)
+        try:
+            response = df.chat(prompt)
+        except Exception as exc:
+            logger.exception(
+                "PandasAI chat failed. model=%s data_path=%s",
+                self.settings.pandasai_model,
+                data_path,
+            )
+            raise RuntimeError(
+                f"PandasAI chat failed using model '{self.settings.pandasai_model}'. "
+                f"{exc.__class__.__name__}: {exc}"
+            ) from exc
         code = getattr(response, "last_code_executed", None) or getattr(df, "last_code_executed", None)
+        response_error = getattr(response, "error", None)
+        if response_error or response.__class__.__name__.lower() == "errorresponse":
+            raise RuntimeError(
+                "PandasAI returned an error response. "
+                f"Error: {response_error or getattr(response, 'value', response)}. "
+                f"Last code: {code or 'not generated'}"
+            )
         return response, code
+
+    def preflight(self, live: bool = False) -> dict[str, Any]:
+        if not self.settings.openai_api_key:
+            return {
+                "status": "failed",
+                "openai_api_key_loaded": False,
+                "model": self.settings.pandasai_model,
+                "error": "OPENAI_API_KEY is not loaded.",
+            }
+
+        from litellm import get_llm_provider
+
+        model, provider, _, _ = get_llm_provider(self.settings.pandasai_model)
+        result = {
+            "status": "ok",
+            "openai_api_key_loaded": True,
+            "configured_model": self.settings.pandasai_model,
+            "resolved_model": model,
+            "provider": provider,
+            "live_check": live,
+        }
+        if not live:
+            return result
+
+        try:
+            from litellm import completion
+
+            response = completion(
+                model=self.settings.pandasai_model,
+                api_key=self.settings.openai_api_key,
+                messages=[{"role": "user", "content": "Reply with OK."}],
+                max_tokens=5,
+                timeout=20,
+                num_retries=0,
+            )
+            result["live_response"] = response.choices[0].message.content
+            return result
+        except Exception as exc:
+            logger.exception("PandasAI/LiteLLM live preflight failed.")
+            return {
+                **result,
+                "status": "failed",
+                "error_type": exc.__class__.__name__,
+                "error": str(exc),
+            }
 
     def _normalize_response(self, dataset: dict[str, Any], job_id: str, response: Any, code: str | None, prompt: str) -> dict[str, Any]:
         value = getattr(response, "value", response)
@@ -97,6 +167,8 @@ class PandasAIAdapter:
 
     def _response_type(self, response: Any, value: Any) -> str:
         class_name = response.__class__.__name__.lower()
+        if "error" in class_name or getattr(response, "error", None):
+            return "error"
         if isinstance(value, pd.DataFrame) or "dataframe" in class_name:
             return "dataframe"
         if isinstance(value, (int, float)) or "number" in class_name:

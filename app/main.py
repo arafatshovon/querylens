@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from .config import Settings, get_settings
@@ -70,6 +70,10 @@ def create_app(
                 "openai_api_key_loaded": bool(settings.openai_api_key),
                 "openai_model": settings.openai_model,
             }
+
+    @app.get("/debug/pandasai-preflight")
+    def pandasai_preflight(live: bool = Query(default=False)) -> dict:
+        return pandasai.preflight(live=live)
 
     @app.post("/datasets/upload", response_model=UploadResponse, status_code=202)
     async def upload_dataset(
@@ -177,7 +181,7 @@ def create_app(
         )
         job_id = runner.enqueue(
             background_tasks,
-            "lida_visualization",
+            "chat_qa",
             owner_id,
             workspace_id,
             session["dataset_id"],
