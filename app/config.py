@@ -22,6 +22,9 @@ class Settings:
     openai_api_key: str | None = None
     openai_model: str = "gpt-4o-mini"
     lida_library: Literal["seaborn", "matplotlib", "plotly"] = "seaborn"
+    pandasai_model: str = "gpt-4.1-mini"
+    pandasai_temperature: float = 0.3
+    dataframe_preview_rows: int = 20
 
 
 @lru_cache
@@ -42,4 +45,7 @@ def get_settings() -> Settings:
         openai_api_key=os.getenv("OPENAI_API_KEY"),
         openai_model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         lida_library=os.getenv("LIDA_LIBRARY", "seaborn"),  # type: ignore[arg-type]
+        pandasai_model=os.getenv("PANDASAI_MODEL", "gpt-4.1-mini"),
+        pandasai_temperature=float(os.getenv("PANDASAI_TEMPERATURE", "0.3")),
+        dataframe_preview_rows=int(os.getenv("DATAFRAME_PREVIEW_ROWS", "20")),
     )

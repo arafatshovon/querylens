@@ -1,0 +1,49 @@
+from __future__ import annotations
+
+from typing import Any
+
+
+def compose_assistant_response(
+    prompt: str,
+    route: dict[str, Any],
+    answer: dict[str, Any],
+    chart_result: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    chart_result = chart_result or {}
+    warnings = warnings or []
+    charts = chart_result.get("charts", [])
+    artifacts = [*answer.get("artifacts", []), *chart_result.get("artifacts", [])]
+
+    answer_text = answer.get("answer_text") or "I generated a response for your question."
+    if charts and "chart" not in answer_text.lower():
+        content = f"{answer_text}\n\nI also generated {len(charts)} chart(s) for this question."
+    else:
+        content = answer_text
+
+    metadata = {
+        "prompt": prompt,
+        "route": route,
+        "answer": answer,
+        "chart_result": chart_result,
+        "charts": charts,
+        "artifacts": artifacts,
+        "warnings": warnings,
+    }
+    result = {
+        "answer_text": answer_text,
+        "answer_type": answer.get("answer_type"),
+        "answer_engine": answer.get("answer_engine", "pandasai"),
+        "needs_data_answer": route.get("needs_data_answer", True),
+        "needs_visualization": route.get("needs_visualization", False),
+        "charts": charts,
+        "dataframe_preview": answer.get("dataframe_preview"),
+        "artifacts": artifacts,
+        "pandasai_code": answer.get("pandasai_code") or chart_result.get("pandasai_code"),
+        "warnings": warnings,
+    }
+    return {
+        "content": content,
+        "metadata": metadata,
+        "result": result,
+    }

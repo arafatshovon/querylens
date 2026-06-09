@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse
 from .config import Settings, get_settings
 from .jobs import JobRunner
 from .lida_adapter import LidaAdapter
+from .pandasai_adapter import PandasAIAdapter
 from .repository import Repository, from_json
 from .schemas import (
     ChatMessageCreate,
@@ -29,19 +30,25 @@ from dotenv import load_dotenv
 load_dotenv()
 
 
-def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    lida_adapter: LidaAdapter | None = None,
+    pandasai_adapter: PandasAIAdapter | None = None,
+) -> FastAPI:
     settings = settings or get_settings()
     repo = Repository(settings.database_url or settings.sqlite_path)
     repo.init_db()
     storage = LocalStorage(settings)
     lida = lida_adapter or LidaAdapter(settings, storage, repo)
-    runner = JobRunner(settings, repo, lida)
+    pandasai = pandasai_adapter or PandasAIAdapter(settings, storage, repo)
+    runner = JobRunner(settings, repo, lida, pandasai)
 
     app = FastAPI(title=settings.app_name)
     app.state.settings = settings
     app.state.repo = repo
     app.state.storage = storage
     app.state.runner = runner
+    app.state.pandasai = pandasai
 
     @app.get("/health")
     def health() -> dict:
@@ -174,7 +181,7 @@ def create_app(settings: Settings | None = None, lida_adapter: LidaAdapter | Non
             owner_id,
             workspace_id,
             session["dataset_id"],
-            lambda created_job_id: runner.visualize_with_pipeline(created_job_id, request.prompt, request.library),
+            lambda created_job_id: runner.answer_chat_message_with_pipeline(created_job_id, request.prompt, request.library),
             chat_session_id=chat_session_id,
             user_message_id=user_message_id,
         )

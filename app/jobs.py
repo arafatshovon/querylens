@@ -9,18 +9,23 @@ from fastapi import BackgroundTasks
 
 from .config import Settings
 from .data_processing import prepare_dataset
+from .intent_router import IntentRouter
 from .lida_adapter import LidaAdapter
+from .pandasai_adapter import PandasAIAdapter
 from .repository import Repository, from_json, to_json, utcnow
+from .response_composer import compose_assistant_response
 
 
 logger = logging.getLogger(__name__)
 
 
 class JobRunner:
-    def __init__(self, settings: Settings, repo: Repository, lida: LidaAdapter):
+    def __init__(self, settings: Settings, repo: Repository, lida: LidaAdapter, pandasai: PandasAIAdapter | None = None):
         self.settings = settings
         self.repo = repo
         self.lida = lida
+        self.pandasai = pandasai
+        self.intent_router = IntentRouter()
 
     def enqueue(
         self,
@@ -104,13 +109,80 @@ class JobRunner:
         except Exception as exc:
             self._fail(job_id, "LIDA visualization failed.", exc)
 
-    def _persist_chat_assistant_message(self, job: dict[str, Any], result: dict[str, Any], prompt: str) -> dict[str, Any]:
+    def answer_chat_message_with_pipeline(self, job_id: str, prompt: str, library: str | None) -> None:
+        job, dataset = self._job_dataset(job_id)
+        if not job or not dataset:
+            return
+        if not self.pandasai:
+            self._fail(job_id, "Chat QA failed.", RuntimeError("PandasAI adapter is not configured."))
+            return
+
+        self._start(job_id)
+        try:
+            dataset, profiled_inline = self._ensure_dataset_ready(dataset)
+            route = self.intent_router.route(prompt).to_dict()
+            answer = self.pandasai.answer(dataset, job_id, prompt)
+            chart_result: dict[str, Any] | None = None
+            warnings: list[str] = []
+            summary_cached = None
+
+            if route["needs_visualization"]:
+                try:
+                    summary, summary_cached = self._get_or_create_summary(dataset)
+                    chart_result = self.lida.visualize(dataset, job_id, summary, prompt, library)
+                    chart_result = {
+                        **chart_result,
+                        "chart_engine": "lida",
+                        "fallback_used": False,
+                    }
+                except Exception as exc:
+                    logger.exception("LIDA chart generation failed; falling back to PandasAI. job_id=%s", job_id)
+                    warnings.append(f"LIDA chart generation failed; used PandasAI fallback. {exc.__class__.__name__}: {exc}")
+                    fallback = self.pandasai.chart(dataset, job_id, prompt)
+                    chart_result = {
+                        **fallback,
+                        "chart_engine": "pandasai",
+                        "fallback_used": True,
+                    }
+
+            composed = compose_assistant_response(
+                prompt=prompt,
+                route=route,
+                answer=answer,
+                chart_result=chart_result,
+                warnings=warnings,
+            )
+            result = self._persist_chat_assistant_message(
+                job,
+                {
+                    **composed["result"],
+                    "prompt": prompt,
+                    "route": route,
+                    "summary_cached": summary_cached,
+                    "profiled_inline": profiled_inline,
+                },
+                prompt,
+                content=composed["content"],
+                metadata=composed["metadata"],
+            )
+            self._succeed(job_id, result)
+        except Exception as exc:
+            self._fail(job_id, "Chat QA failed.", exc)
+
+    def _persist_chat_assistant_message(
+        self,
+        job: dict[str, Any],
+        result: dict[str, Any],
+        prompt: str,
+        content: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
         if not job.get("chat_session_id"):
             return result
 
         assistant_message_id = uuid4().hex
-        content = f"Generated visualization for: {prompt}"
-        metadata = {
+        content = content or f"Generated visualization for: {prompt}"
+        metadata = metadata or {
             "prompt": prompt,
             "goal": result.get("goal"),
             "goal_source": result.get("goal_source"),

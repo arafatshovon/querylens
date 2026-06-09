@@ -8,10 +8,13 @@ services:
       MPLCONFIGDIR: /app/storage/matplotlib
       OPENAI_API_KEY: ${OPENAI_API_KEY}
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+      PANDASAI_MODEL: ${PANDASAI_MODEL:-gpt-4.1-mini}
+      PANDASAI_TEMPERATURE: ${PANDASAI_TEMPERATURE:-0.3}
+      DATAFRAME_PREVIEW_ROWS: ${DATAFRAME_PREVIEW_ROWS:-20}
     ports:
       - "8000:8000"
     volumes:
-      - querylens_storage:/app/storage
+      - ./storage:/app/storage
     depends_on:
       postgres:
         condition: service_healthy
@@ -34,4 +37,4 @@ services:
 
 volumes:
   postgres_data:
-  querylens_storage:
+  # querylens_storage:

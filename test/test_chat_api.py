@@ -15,8 +15,9 @@ PNG_BYTES = (
 
 
 class FakeLidaAdapter:
-    def __init__(self):
+    def __init__(self, fail_visualize=False):
         self.summarize_calls = 0
+        self.fail_visualize = fail_visualize
 
     def summarize(self, data_path: Path):
         self.summarize_calls += 1
@@ -29,6 +30,8 @@ class FakeLidaAdapter:
         }
 
     def visualize(self, dataset, job_id, summary, prompt, library=None):
+        if self.fail_visualize:
+            raise RuntimeError("lida failed")
         artifact_dir = Path(dataset["original_path"]).parents[1] / ".." / ".." / "artifacts" / dataset["id"] / job_id
         artifact_dir = artifact_dir.resolve()
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -65,7 +68,53 @@ class FakeLidaAdapter:
         }
 
 
-def make_client(tmp_path):
+class FakePandasAIAdapter:
+    def __init__(self):
+        self.answer_calls = 0
+        self.chart_calls = 0
+
+    def answer(self, dataset, job_id, prompt):
+        self.answer_calls += 1
+        return {
+            "answer_engine": "pandasai",
+            "answer_type": "string",
+            "answer_text": f"Answer: {prompt}",
+            "dataframe_preview": None,
+            "artifacts": [],
+            "charts": [],
+            "pandasai_code": "print('answer')",
+            "warnings": [],
+        }
+
+    def chart(self, dataset, job_id, prompt):
+        self.chart_calls += 1
+        artifact_dir = Path(dataset["original_path"]).parents[1] / ".." / ".." / "artifacts" / dataset["id"] / job_id
+        artifact_dir = artifact_dir.resolve()
+        artifact_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = artifact_dir / "pandasai-chart.png"
+        artifact_path.write_bytes(PNG_BYTES)
+        artifact_id = "pandasai-artifact-" + job_id
+        self.repo.create_artifact(
+            {
+                "id": artifact_id,
+                "dataset_id": dataset["id"],
+                "job_id": job_id,
+                "owner_id": dataset["owner_id"],
+                "workspace_id": dataset["workspace_id"],
+                "path": str(artifact_path),
+                "mime_type": "image/png",
+                "metadata_json": "{}",
+            }
+        )
+        return {
+            "charts": [{"artifact_id": artifact_id, "image_url": f"/artifacts/{artifact_id}", "chart_engine": "pandasai"}],
+            "artifacts": [{"artifact_id": artifact_id, "image_url": f"/artifacts/{artifact_id}", "chart_engine": "pandasai"}],
+            "warnings": ["fake pandasai chart fallback"],
+            "pandasai_code": "print('chart')",
+        }
+
+
+def make_client(tmp_path, fail_lida_visualize=False):
     settings = Settings(
         storage_dir=tmp_path / "storage",
         sqlite_path=tmp_path / "storage" / "querylens.db",
@@ -74,10 +123,13 @@ def make_client(tmp_path):
         sample_rows=3,
         max_lida_rows=10,
     )
-    fake_lida = FakeLidaAdapter()
-    app = create_app(settings=settings, lida_adapter=fake_lida)
+    fake_lida = FakeLidaAdapter(fail_visualize=fail_lida_visualize)
+    fake_pandasai = FakePandasAIAdapter()
+    app = create_app(settings=settings, lida_adapter=fake_lida, pandasai_adapter=fake_pandasai)
     fake_lida.repo = app.state.repo
+    fake_pandasai.repo = app.state.repo
     app.state.fake_lida = fake_lida
+    app.state.fake_pandasai = fake_pandasai
     return TestClient(app)
 
 
@@ -106,6 +158,10 @@ def test_chat_session_message_job_and_artifacts(tmp_path):
     job = client.get(f"/jobs/{message_response.json()['job_id']}").json()
     assert job["status"] == "succeeded"
     assert job["result"]["assistant_message_id"]
+    assert job["result"]["answer_engine"] == "pandasai"
+    assert job["result"]["needs_visualization"] is True
+    assert job["result"]["answer_text"] == "Answer: Show sales by region"
+    assert client.app.state.fake_pandasai.answer_calls == 1
 
     detail = client.get(f"/chat-sessions/{chat_session_id}").json()
     assert detail["title"] == "Sales chat"
@@ -118,6 +174,44 @@ def test_chat_session_message_job_and_artifacts(tmp_path):
     artifact_response = client.get(detail["messages"][1]["artifacts"][0]["image_url"])
     assert artifact_response.status_code == 200
     assert artifact_response.headers["content-type"] == "image/png"
+
+
+def test_chat_data_only_prompt_skips_lida_chart(tmp_path):
+    client = make_client(tmp_path)
+    dataset_id = upload_csv(client)
+    chat_session_id = client.post("/chat-sessions", json={"dataset_id": dataset_id}).json()["chat_session_id"]
+
+    message_response = client.post(
+        f"/chat-sessions/{chat_session_id}/messages",
+        json={"prompt": "What is the total sales?"},
+    )
+
+    assert message_response.status_code == 202
+    job = client.get(f"/jobs/{message_response.json()['job_id']}").json()
+    assert job["status"] == "succeeded"
+    assert job["result"]["needs_visualization"] is False
+    assert job["result"]["charts"] == []
+    assert client.app.state.fake_pandasai.answer_calls == 1
+    assert client.app.state.fake_lida.summarize_calls == 0
+
+
+def test_chat_visualization_uses_pandasai_chart_fallback_when_lida_fails(tmp_path):
+    client = make_client(tmp_path, fail_lida_visualize=True)
+    dataset_id = upload_csv(client)
+    chat_session_id = client.post("/chat-sessions", json={"dataset_id": dataset_id}).json()["chat_session_id"]
+
+    message_response = client.post(
+        f"/chat-sessions/{chat_session_id}/messages",
+        json={"prompt": "Show sales by region"},
+    )
+
+    assert message_response.status_code == 202
+    job = client.get(f"/jobs/{message_response.json()['job_id']}").json()
+    assert job["status"] == "succeeded"
+    assert job["result"]["needs_visualization"] is True
+    assert job["result"]["charts"][0]["chart_engine"] == "pandasai"
+    assert job["result"]["warnings"]
+    assert client.app.state.fake_pandasai.chart_calls == 1
 
 
 def test_chat_session_owner_isolation(tmp_path):

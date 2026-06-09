@@ -1,9 +1,9 @@
 ### Project QueryLens
 ### Inprogress
 
-## LIDA Service
+## Dataframe Chat Service
 
-FastAPI service for uploading CSV/XLSX datasets and generating LIDA chart artifacts through chat-style async visualization jobs.
+FastAPI service for uploading CSV/XLSX datasets and answering chat questions with PandasAI. If a prompt needs a visualization, the service generates a LIDA chart first and falls back to a PandasAI chart if LIDA fails.
 
 ### Run locally
 
@@ -12,7 +12,7 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
-Set `OPENAI_API_KEY` in `.env` before calling the visualization endpoint.
+Set `OPENAI_API_KEY` in `.env` before calling the chat or visualization endpoints.
 
 ### Run with Docker
 
@@ -39,9 +39,11 @@ postgresql+psycopg://querylens:querylens@postgres:5432/querylens
 - `POST /chat-sessions` creates a chat session for a dataset.
 - `GET /chat-sessions` lists previous chat sessions for the current `X-User-Id` / `X-Workspace-Id`.
 - `GET /chat-sessions/{chat_session_id}` returns dataset metadata, message history, and linked artifacts.
-- `POST /chat-sessions/{chat_session_id}/messages` adds a user question and starts an async visualization job.
+- `POST /chat-sessions/{chat_session_id}/messages` adds a user question and starts an async PandasAI QA job. The router adds LIDA chart generation when the prompt asks for a chart, trend, comparison, dashboard, or similar visual output.
 - `POST /datasets/{dataset_id}/visualizations` starts the full graph pipeline from a user prompt. The job profiles the dataset if needed, creates or reuses the cached LIDA summary, builds a prompt-based goal, and generates chart artifacts.
 - `GET /jobs/{job_id}` returns job status/result.
 - `GET /artifacts/{artifact_id}` serves generated chart images.
 
-The direct dataset visualization endpoint is kept for compatibility. New UI work should use the chat-session message endpoint.
+Chat job results include `answer_text`, `answer_type`, `answer_engine`, `needs_visualization`, `charts`, `dataframe_preview`, `artifacts`, `pandasai_code`, and `warnings`.
+
+The direct dataset visualization endpoint is kept for compatibility and remains LIDA-focused. New UI work should use the chat-session message endpoint.
