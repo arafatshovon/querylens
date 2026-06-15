@@ -46,4 +46,6 @@ postgresql+psycopg://querylens:querylens@postgres:5432/querylens
 
 Chat job results include `answer_text`, `answer_type`, `answer_engine`, `needs_visualization`, `charts`, `dataframe_preview`, `artifacts`, `pandasai_code`, and `warnings`.
 
+For follow-up questions, the chat job loads the latest completed question-answer pairs, resolves references into a standalone internal prompt, and then sends that prompt through PandasAI and optional LIDA visualization. The original user message remains unchanged in chat history. Job results and message metadata include `original_prompt`, `resolved_prompt`, and `context_resolution`.
+
 The direct dataset visualization endpoint is kept for compatibility and remains LIDA-focused. New UI work should use the chat-session message endpoint.

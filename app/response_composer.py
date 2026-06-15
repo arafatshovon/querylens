@@ -9,6 +9,8 @@ def compose_assistant_response(
     answer: dict[str, Any],
     chart_result: dict[str, Any] | None = None,
     warnings: list[str] | None = None,
+    original_prompt: str | None = None,
+    context_resolution: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     chart_result = chart_result or {}
     warnings = warnings or []
@@ -23,6 +25,9 @@ def compose_assistant_response(
 
     metadata = {
         "prompt": prompt,
+        "original_prompt": original_prompt or prompt,
+        "resolved_prompt": prompt,
+        "context_resolution": context_resolution,
         "route": route,
         "answer": answer,
         "chart_result": chart_result,

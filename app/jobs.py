@@ -8,6 +8,7 @@ from uuid import uuid4
 from fastapi import BackgroundTasks
 
 from .config import Settings
+from .context_resolver import ContextResolver
 from .data_processing import prepare_dataset
 from .intent_router import IntentRouter
 from .lida_adapter import LidaAdapter
@@ -20,11 +21,19 @@ logger = logging.getLogger(__name__)
 
 
 class JobRunner:
-    def __init__(self, settings: Settings, repo: Repository, lida: LidaAdapter, pandasai: PandasAIAdapter | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        repo: Repository,
+        lida: LidaAdapter,
+        pandasai: PandasAIAdapter | None = None,
+        context_resolver: ContextResolver | None = None,
+    ):
         self.settings = settings
         self.repo = repo
         self.lida = lida
         self.pandasai = pandasai
+        self.context_resolver = context_resolver or ContextResolver(settings)
         self.intent_router = IntentRouter()
 
     def enqueue(
@@ -120,16 +129,28 @@ class JobRunner:
         self._start(job_id)
         try:
             dataset, profiled_inline = self._ensure_dataset_ready(dataset)
-            route = self.intent_router.route(prompt).to_dict()
-            answer = self.pandasai.answer(dataset, job_id, prompt)
+            history = self.repo.list_recent_completed_chat_turns(
+                job["chat_session_id"],
+                job["user_message_id"],
+                self.settings.context_history_pairs,
+            )
+            context_resolution = self.context_resolver.resolve(prompt, history)
+            resolved_prompt = context_resolution["standalone_prompt"]
+            if job.get("user_message_id"):
+                self.repo.update_chat_message(job["user_message_id"], metadata_json=to_json({"context_resolution": context_resolution}))
+
+            route = self.intent_router.route(resolved_prompt).to_dict()
+            answer = self.pandasai.answer(dataset, job_id, resolved_prompt)
             chart_result: dict[str, Any] | None = None
             warnings: list[str] = []
             summary_cached = None
+            if context_resolution.get("error"):
+                warnings.append(f"Context resolution failed; used original prompt. {context_resolution['error']}")
 
             if route["needs_visualization"]:
                 try:
                     summary, summary_cached = self._get_or_create_summary(dataset)
-                    chart_result = self.lida.visualize(dataset, job_id, summary, prompt, library)
+                    chart_result = self.lida.visualize(dataset, job_id, summary, resolved_prompt, library)
                     chart_result = {
                         **chart_result,
                         "chart_engine": "lida",
@@ -138,7 +159,7 @@ class JobRunner:
                 except Exception as exc:
                     logger.exception("LIDA chart generation failed; falling back to PandasAI. job_id=%s", job_id)
                     warnings.append(f"LIDA chart generation failed; used PandasAI fallback. {exc.__class__.__name__}: {exc}")
-                    fallback = self.pandasai.chart(dataset, job_id, prompt)
+                    fallback = self.pandasai.chart(dataset, job_id, resolved_prompt)
                     chart_result = {
                         **fallback,
                         "chart_engine": "pandasai",
@@ -146,17 +167,22 @@ class JobRunner:
                     }
 
             composed = compose_assistant_response(
-                prompt=prompt,
+                prompt=resolved_prompt,
                 route=route,
                 answer=answer,
                 chart_result=chart_result,
                 warnings=warnings,
+                original_prompt=prompt,
+                context_resolution=context_resolution,
             )
             result = self._persist_chat_assistant_message(
                 job,
                 {
                     **composed["result"],
-                    "prompt": prompt,
+                    "prompt": resolved_prompt,
+                    "original_prompt": prompt,
+                    "resolved_prompt": resolved_prompt,
+                    "context_resolution": context_resolution,
                     "route": route,
                     "summary_cached": summary_cached,
                     "profiled_inline": profiled_inline,

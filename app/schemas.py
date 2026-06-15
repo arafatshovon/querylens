@@ -100,3 +100,9 @@ class SmartGoalOutput(BaseModel):
     question: str = Field(..., min_length=1)
     visualization: str = Field(..., min_length=1)
     rationale: str = Field(..., min_length=1)
+
+
+class ContextResolutionOutput(BaseModel):
+    is_follow_up: bool
+    standalone_prompt: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1)

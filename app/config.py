@@ -27,6 +27,9 @@ class Settings:
     pandasai_max_retries: int = 3
     pandasai_verbose: bool = False
     dataframe_preview_rows: int = 20
+    context_history_pairs: int = 3
+    context_resolver_model: str | None = None
+    context_resolver_temperature: float = 0.0
 
 
 @lru_cache
@@ -52,4 +55,7 @@ def get_settings() -> Settings:
         pandasai_max_retries=int(os.getenv("PANDASAI_MAX_RETRIES", "1")),
         pandasai_verbose=os.getenv("PANDASAI_VERBOSE", "false").lower() == "true",
         dataframe_preview_rows=int(os.getenv("DATAFRAME_PREVIEW_ROWS", "20")),
+        context_history_pairs=int(os.getenv("CONTEXT_HISTORY_PAIRS", "3")),
+        context_resolver_model=os.getenv("CONTEXT_RESOLVER_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+        context_resolver_temperature=float(os.getenv("CONTEXT_RESOLVER_TEMPERATURE", "0")),
     )

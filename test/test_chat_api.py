@@ -72,9 +72,12 @@ class FakePandasAIAdapter:
     def __init__(self):
         self.answer_calls = 0
         self.chart_calls = 0
+        self.answer_prompts = []
+        self.chart_prompts = []
 
     def answer(self, dataset, job_id, prompt):
         self.answer_calls += 1
+        self.answer_prompts.append(prompt)
         return {
             "answer_engine": "pandasai",
             "answer_type": "string",
@@ -88,6 +91,7 @@ class FakePandasAIAdapter:
 
     def chart(self, dataset, job_id, prompt):
         self.chart_calls += 1
+        self.chart_prompts.append(prompt)
         artifact_dir = Path(dataset["original_path"]).parents[1] / ".." / ".." / "artifacts" / dataset["id"] / job_id
         artifact_dir = artifact_dir.resolve()
         artifact_dir.mkdir(parents=True, exist_ok=True)
@@ -114,7 +118,26 @@ class FakePandasAIAdapter:
         }
 
 
-def make_client(tmp_path, fail_lida_visualize=False):
+class FakeContextResolver:
+    def __init__(self):
+        self.calls = []
+
+    def resolve(self, prompt, history):
+        self.calls.append({"prompt": prompt, "history": history})
+        resolved = "What is the total sales for South?" if history and prompt == "What about South?" else prompt
+        return {
+            "original_prompt": prompt,
+            "standalone_prompt": resolved,
+            "is_follow_up": resolved != prompt,
+            "source": "fake",
+            "reason": "Resolved from prior sales question." if resolved != prompt else "Already standalone.",
+            "history_pair_count": len(history),
+            "history_message_ids": [],
+            "error": None,
+        }
+
+
+def make_client(tmp_path, fail_lida_visualize=False, context_resolver=None):
     settings = Settings(
         storage_dir=tmp_path / "storage",
         sqlite_path=tmp_path / "storage" / "querylens.db",
@@ -125,7 +148,12 @@ def make_client(tmp_path, fail_lida_visualize=False):
     )
     fake_lida = FakeLidaAdapter(fail_visualize=fail_lida_visualize)
     fake_pandasai = FakePandasAIAdapter()
-    app = create_app(settings=settings, lida_adapter=fake_lida, pandasai_adapter=fake_pandasai)
+    app = create_app(
+        settings=settings,
+        lida_adapter=fake_lida,
+        pandasai_adapter=fake_pandasai,
+        context_resolver=context_resolver,
+    )
     fake_lida.repo = app.state.repo
     fake_pandasai.repo = app.state.repo
     app.state.fake_lida = fake_lida
@@ -225,3 +253,61 @@ def test_chat_session_owner_isolation(tmp_path):
     )
 
     assert response.status_code == 404
+
+
+def test_follow_up_uses_resolved_prompt_and_keeps_original_message(tmp_path):
+    resolver = FakeContextResolver()
+    client = make_client(tmp_path, context_resolver=resolver)
+    dataset_id = upload_csv(client)
+    chat_session_id = client.post("/chat-sessions", json={"dataset_id": dataset_id}).json()["chat_session_id"]
+
+    first = client.post(
+        f"/chat-sessions/{chat_session_id}/messages",
+        json={"prompt": "What is the total sales for North?"},
+    )
+    assert client.get(f"/jobs/{first.json()['job_id']}").json()["status"] == "succeeded"
+
+    follow_up = client.post(
+        f"/chat-sessions/{chat_session_id}/messages",
+        json={"prompt": "What about South?"},
+    )
+    job = client.get(f"/jobs/{follow_up.json()['job_id']}").json()
+
+    assert job["status"] == "succeeded"
+    assert job["result"]["original_prompt"] == "What about South?"
+    assert job["result"]["resolved_prompt"] == "What is the total sales for South?"
+    assert job["result"]["context_resolution"]["is_follow_up"] is True
+    assert client.app.state.fake_pandasai.answer_prompts[-1] == "What is the total sales for South?"
+    assert resolver.calls[-1]["history"][0]["question"] == "What is the total sales for North?"
+
+    detail = client.get(f"/chat-sessions/{chat_session_id}").json()
+    follow_up_message = detail["messages"][-2]
+    assert follow_up_message["role"] == "user"
+    assert follow_up_message["content"] == "What about South?"
+    assert follow_up_message["metadata"]["context_resolution"]["standalone_prompt"] == "What is the total sales for South?"
+
+
+def test_context_uses_only_latest_three_completed_turns(tmp_path):
+    resolver = FakeContextResolver()
+    client = make_client(tmp_path, context_resolver=resolver)
+    dataset_id = upload_csv(client)
+    chat_session_id = client.post("/chat-sessions", json={"dataset_id": dataset_id}).json()["chat_session_id"]
+
+    for number in range(1, 5):
+        response = client.post(
+            f"/chat-sessions/{chat_session_id}/messages",
+            json={"prompt": f"Question {number}"},
+        )
+        assert client.get(f"/jobs/{response.json()['job_id']}").json()["status"] == "succeeded"
+
+    response = client.post(
+        f"/chat-sessions/{chat_session_id}/messages",
+        json={"prompt": "Final question"},
+    )
+    assert client.get(f"/jobs/{response.json()['job_id']}").json()["status"] == "succeeded"
+
+    assert [turn["question"] for turn in resolver.calls[-1]["history"]] == [
+        "Question 2",
+        "Question 3",
+        "Question 4",
+    ]

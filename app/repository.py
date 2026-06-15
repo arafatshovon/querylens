@@ -225,6 +225,47 @@ class Repository:
         stmt = select(chat_messages).where(chat_messages.c.chat_session_id == chat_session_id).order_by(chat_messages.c.created_at)
         return self._fetch_all(stmt)
 
+    def list_recent_completed_chat_turns(
+        self,
+        chat_session_id: str,
+        before_message_id: str | None,
+        limit: int = 3,
+    ) -> list[dict[str, Any]]:
+        messages = self.list_chat_messages(chat_session_id)
+        messages_by_id = {message["id"]: message for message in messages}
+        current_message = messages_by_id.get(before_message_id) if before_message_id else None
+        stmt = (
+            select(jobs)
+            .where(
+                jobs.c.chat_session_id == chat_session_id,
+                jobs.c.user_message_id.is_not(None),
+                jobs.c.assistant_message_id.is_not(None),
+                jobs.c.status == "succeeded",
+            )
+            .order_by(jobs.c.created_at)
+        )
+        turns: list[dict[str, Any]] = []
+        for job in self._fetch_all(stmt):
+            user_message = messages_by_id.get(job["user_message_id"])
+            assistant_message = messages_by_id.get(job["assistant_message_id"])
+            if not user_message or not assistant_message:
+                continue
+            if current_message and user_message["created_at"] >= current_message["created_at"]:
+                continue
+            metadata = from_json(assistant_message.get("metadata_json"), {})
+            turns.append(
+                {
+                    "user_message_id": user_message["id"],
+                    "assistant_message_id": assistant_message["id"],
+                    "question": user_message["content"],
+                    "answer": assistant_message["content"],
+                    "answer_type": metadata.get("answer", {}).get("answer_type"),
+                    "dataframe_preview": metadata.get("answer", {}).get("dataframe_preview"),
+                    "chart_goal": metadata.get("chart_result", {}).get("goal"),
+                }
+            )
+        return turns[-max(limit, 0) :] if limit else []
+
     def create_job(self, row: dict[str, Any]) -> None:
         now = utcnow()
         payload = {

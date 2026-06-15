@@ -9,6 +9,7 @@ from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException,
 from fastapi.responses import FileResponse
 
 from .config import Settings, get_settings
+from .context_resolver import ContextResolver
 from .jobs import JobRunner
 from .lida_adapter import LidaAdapter
 from .pandasai_adapter import PandasAIAdapter
@@ -34,6 +35,7 @@ def create_app(
     settings: Settings | None = None,
     lida_adapter: LidaAdapter | None = None,
     pandasai_adapter: PandasAIAdapter | None = None,
+    context_resolver: ContextResolver | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     repo = Repository(settings.database_url or settings.sqlite_path)
@@ -41,7 +43,8 @@ def create_app(
     storage = LocalStorage(settings)
     lida = lida_adapter or LidaAdapter(settings, storage, repo)
     pandasai = pandasai_adapter or PandasAIAdapter(settings, storage, repo)
-    runner = JobRunner(settings, repo, lida, pandasai)
+    resolver = context_resolver or ContextResolver(settings)
+    runner = JobRunner(settings, repo, lida, pandasai, resolver)
 
     app = FastAPI(title=settings.app_name)
     app.state.settings = settings
@@ -49,6 +52,7 @@ def create_app(
     app.state.storage = storage
     app.state.runner = runner
     app.state.pandasai = pandasai
+    app.state.context_resolver = resolver
 
     @app.get("/health")
     def health() -> dict:
@@ -80,8 +84,8 @@ def create_app(
         background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
         sheet_name: Annotated[str | None, Form()] = None,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> UploadResponse:
         dataset_id = uuid4().hex
         path = await storage.save_upload(file, dataset_id)
@@ -109,8 +113,8 @@ def create_app(
     @app.get("/datasets/{dataset_id}", response_model=DatasetResponse)
     def get_dataset(
         dataset_id: str,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> DatasetResponse:
         dataset = require_dataset(dataset_id, owner_id, workspace_id)
         return dataset_response(dataset)
@@ -118,8 +122,8 @@ def create_app(
     @app.post("/chat-sessions", response_model=ChatSessionSummary, status_code=201)
     def create_chat_session(
         request: ChatSessionCreate,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> ChatSessionSummary:
         dataset = require_dataset(request.dataset_id, owner_id, workspace_id)
         chat_session_id = uuid4().hex
@@ -137,16 +141,16 @@ def create_app(
 
     @app.get("/chat-sessions", response_model=list[ChatSessionSummary])
     def list_chat_sessions(
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> list[ChatSessionSummary]:
         return [chat_session_response(row) for row in repo.list_chat_sessions(owner_id, workspace_id)]
 
     @app.get("/chat-sessions/{chat_session_id}", response_model=ChatSessionDetail)
     def get_chat_session(
         chat_session_id: str,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> ChatSessionDetail:
         session = require_chat_session(chat_session_id, owner_id, workspace_id)
         dataset = require_dataset(session["dataset_id"], owner_id, workspace_id)
@@ -162,8 +166,8 @@ def create_app(
         chat_session_id: str,
         request: ChatMessageCreate,
         background_tasks: BackgroundTasks,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> JobResponse:
         session = require_chat_session(chat_session_id, owner_id, workspace_id)
         user_message_id = uuid4().hex
@@ -198,8 +202,8 @@ def create_app(
         dataset_id: str,
         request: VisualizationRequest,
         background_tasks: BackgroundTasks,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> JobResponse:
         dataset = require_dataset(dataset_id, owner_id, workspace_id)
         job_id = runner.enqueue(
@@ -215,16 +219,16 @@ def create_app(
     @app.get("/jobs/{job_id}", response_model=JobResponse)
     def get_job(
         job_id: str,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> JobResponse:
         return job_response(require_job(job_id, owner_id, workspace_id))
 
     @app.get("/artifacts/{artifact_id}")
     def get_artifact(
         artifact_id: str,
-        owner_id: Annotated[str, Header(alias="X-User-Id")] = "local-user",
-        workspace_id: Annotated[str, Header(alias="X-Workspace-Id")] = "local-workspace",
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> FileResponse:
         artifact = repo.get_artifact(artifact_id)
         if not artifact or artifact["owner_id"] != owner_id or artifact["workspace_id"] != workspace_id:
