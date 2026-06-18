@@ -1,5 +1,6 @@
 fastapi
 uvicorn
+gradio
 lida
 openai
 llmx
@@ -7,6 +8,8 @@ python-dotenv
 pandas
 openpyxl
 python-multipart
+Pillow
+requests
 pytest
 httpx
 tiktoken

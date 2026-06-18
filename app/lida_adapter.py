@@ -88,7 +88,6 @@ class LidaAdapter:
         path = artifact_dir / f"chart-{index}.png"
         path.write_bytes(image_bytes)
         metadata = {
-            "title": prompt,
             "user_prompt": prompt,
             "goal": jsonable_encoder(goal),
             "rationale": getattr(goal, "rationale", None),

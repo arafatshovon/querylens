@@ -28,7 +28,11 @@ class PandasAIAdapter:
         return self._normalize_response(dataset, job_id, response, code, prompt)
 
     def chart(self, dataset: dict[str, Any], job_id: str, prompt: str) -> dict[str, Any]:
-        chart_prompt = f"Create the best chart for this request and return the chart: {prompt}"
+        chart_prompt = (
+            "Create the best chart for this request and return the chart. "
+            "Do not add a chart title, figure title, subtitle, or axes title; leave the chart untitled. "
+            f"Request: {prompt}"
+        )
         response, code = self._chat(dataset["lida_path"], chart_prompt)
         result = self._normalize_response(dataset, job_id, response, code, chart_prompt)
         return {
@@ -233,7 +237,6 @@ class PandasAIAdapter:
         shutil.copyfile(source, path)
         mime_type = "image/svg+xml" if suffix.lower() == ".svg" else "image/png"
         metadata = {
-            "title": prompt,
             "format": suffix.lstrip(".") or "png",
             "chart_engine": "pandasai",
         }

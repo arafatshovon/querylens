@@ -23,6 +23,7 @@ docker compose up --build
 The compose stack starts:
 
 - `api`: FastAPI app on `http://127.0.0.1:8000`
+- `gradio`: temporary demo frontend on `http://127.0.0.1:7860`
 - `postgres`: PostgreSQL 16 for metadata
 - `querylens_storage`: Docker volume for uploads, prepared files, and generated chart artifacts
 
@@ -30,6 +31,12 @@ The app uses this database URL in Docker:
 
 ```text
 postgresql+psycopg://querylens:querylens@postgres:5432/querylens
+```
+
+The Gradio demo calls the API service through:
+
+```text
+http://api:8000
 ```
 
 ### Main endpoints
