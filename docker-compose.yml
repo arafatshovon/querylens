@@ -1,27 +1,62 @@
+x-app-environment: &app-environment
+  DATABASE_URL: postgresql+psycopg://querylens:querylens@postgres:5432/querylens
+  REDIS_URL: redis://redis:6379/0
+  STORAGE_DIR: /app/storage
+  MPLBACKEND: Agg
+  MPLCONFIGDIR: /app/storage/matplotlib
+  OPENAI_API_KEY: ${OPENAI_API_KEY}
+  OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
+  PANDASAI_MODEL: ${PANDASAI_MODEL:-gpt-4.1-mini}
+  PANDASAI_TEMPERATURE: ${PANDASAI_TEMPERATURE:-0.3}
+  PANDASAI_MAX_RETRIES: ${PANDASAI_MAX_RETRIES:-1}
+  PANDASAI_VERBOSE: ${PANDASAI_VERBOSE:-false}
+  DATAFRAME_PREVIEW_ROWS: ${DATAFRAME_PREVIEW_ROWS:-20}
+  CONTEXT_HISTORY_PAIRS: ${CONTEXT_HISTORY_PAIRS:-3}
+  CONTEXT_RESOLVER_MODEL: ${CONTEXT_RESOLVER_MODEL:-gpt-4.1-mini}
+  CONTEXT_RESOLVER_TEMPERATURE: ${CONTEXT_RESOLVER_TEMPERATURE:-0}
+  JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-900}
+  DISPATCHER_POLL_SECONDS: ${DISPATCHER_POLL_SECONDS:-1}
+
 services:
   api:
     build: .
-    environment:
-      DATABASE_URL: postgresql+psycopg://querylens:querylens@postgres:5432/querylens
-      STORAGE_DIR: /app/storage
-      MPLBACKEND: Agg
-      MPLCONFIGDIR: /app/storage/matplotlib
-      OPENAI_API_KEY: ${OPENAI_API_KEY}
-      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
-      PANDASAI_MODEL: ${PANDASAI_MODEL:-gpt-4.1-mini}
-      PANDASAI_TEMPERATURE: ${PANDASAI_TEMPERATURE:-0.3}
-      PANDASAI_MAX_RETRIES: ${PANDASAI_MAX_RETRIES:-1}
-      PANDASAI_VERBOSE: ${PANDASAI_VERBOSE:-false}
-      DATAFRAME_PREVIEW_ROWS: ${DATAFRAME_PREVIEW_ROWS:-20}
-      CONTEXT_HISTORY_PAIRS: ${CONTEXT_HISTORY_PAIRS:-3}
-      CONTEXT_RESOLVER_MODEL: ${CONTEXT_RESOLVER_MODEL:-gpt-4.1-mini}
-      CONTEXT_RESOLVER_TEMPERATURE: ${CONTEXT_RESOLVER_TEMPERATURE:-0}
+    environment: *app-environment
+    restart: unless-stopped
     ports:
       - "8000:8000"
     volumes:
       - ./storage:/app/storage
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build: .
+    command: ["celery", "-A", "app.task_queue:celery_app", "worker", "--loglevel=INFO", "--pool=prefork", "--concurrency=2", "--queues=querylens.jobs"]
+    environment: *app-environment
+    restart: unless-stopped
+    stop_grace_period: 15m
+    volumes:
+      - ./storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  dispatcher:
+    build: .
+    command: ["python", "-m", "app.dispatcher"]
+    environment: *app-environment
+    restart: unless-stopped
+    volumes:
+      - ./storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
 
   gradio:
@@ -30,6 +65,7 @@ services:
     environment:
       QUERYLENS_API_BASE_URL: http://api:8000
       GRADIO_SERVER_PORT: 7860
+    restart: unless-stopped
     ports:
       - "7860:7860"
     depends_on:
@@ -51,6 +87,18 @@ services:
       timeout: 5s
       retries: 10
 
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
+    restart: unless-stopped
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
 volumes:
   postgres_data:
-  # querylens_storage:
+  redis_data:

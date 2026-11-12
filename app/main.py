@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
 
-from fastapi import BackgroundTasks, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 
 from .config import Settings, get_settings
@@ -81,7 +81,6 @@ def create_app(
 
     @app.post("/datasets/upload", response_model=UploadResponse, status_code=202)
     async def upload_dataset(
-        background_tasks: BackgroundTasks,
         file: UploadFile = File(...),
         sheet_name: Annotated[str | None, Form()] = None,
         owner_id: Annotated[str, Header()] = "local-user",
@@ -101,12 +100,10 @@ def create_app(
             }
         )
         profile_job_id = runner.enqueue(
-            background_tasks,
             "profile_dataset",
             owner_id,
             workspace_id,
             dataset_id,
-            runner.profile_dataset,
         )
         return UploadResponse(dataset_id=dataset_id, profile_job_id=profile_job_id, status="uploaded")
 
@@ -165,54 +162,33 @@ def create_app(
     def create_chat_message(
         chat_session_id: str,
         request: ChatMessageCreate,
-        background_tasks: BackgroundTasks,
         owner_id: Annotated[str, Header()] = "local-user",
         workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> JobResponse:
         session = require_chat_session(chat_session_id, owner_id, workspace_id)
-        user_message_id = uuid4().hex
-        repo.create_chat_message(
-            {
-                "id": user_message_id,
-                "chat_session_id": chat_session_id,
-                "owner_id": owner_id,
-                "workspace_id": workspace_id,
-                "role": "user",
-                "content": request.prompt,
-                "job_id": None,
-                "metadata_json": "{}",
-            }
+        job = repo.create_chat_job(
+            session,
+            request.prompt,
+            request.library,
+            message_id=uuid4().hex,
+            job_id=uuid4().hex,
         )
-        job_id = runner.enqueue(
-            background_tasks,
-            "chat_qa",
-            owner_id,
-            workspace_id,
-            session["dataset_id"],
-            lambda created_job_id: runner.answer_chat_message_with_pipeline(created_job_id, request.prompt, request.library),
-            chat_session_id=chat_session_id,
-            user_message_id=user_message_id,
-        )
-        repo.update_chat_message(user_message_id, job_id=job_id)
-        repo.touch_chat_session(chat_session_id)
-        return job_response(require_job(job_id, owner_id, workspace_id))
+        return job_response(job)
 
     @app.post("/datasets/{dataset_id}/visualizations", response_model=JobResponse, status_code=202)
     def create_visualization(
         dataset_id: str,
         request: VisualizationRequest,
-        background_tasks: BackgroundTasks,
         owner_id: Annotated[str, Header()] = "local-user",
         workspace_id: Annotated[str, Header()] = "local-workspace",
     ) -> JobResponse:
         dataset = require_dataset(dataset_id, owner_id, workspace_id)
         job_id = runner.enqueue(
-            background_tasks,
             "lida_visualization",
             owner_id,
             workspace_id,
             dataset["id"],
-            lambda created_job_id: runner.visualize_with_pipeline(created_job_id, request.prompt, request.library),
+            request={"prompt": request.prompt, "library": request.library},
         )
         return job_response(require_job(job_id, owner_id, workspace_id))
 
@@ -260,6 +236,11 @@ def create_app(
 
 
 def dataset_response(dataset: dict) -> DatasetResponse:
+    stored_columns = from_json(dataset["columns_json"], [])
+    columns = [
+        str(column.get("name", "")) if isinstance(column, dict) else str(column)
+        for column in stored_columns
+    ]
     return DatasetResponse(
         dataset_id=dataset["id"],
         filename=dataset["filename"],
@@ -267,7 +248,7 @@ def dataset_response(dataset: dict) -> DatasetResponse:
         summary_status=dataset["summary_status"],
         row_count=dataset["row_count"],
         column_count=dataset["column_count"],
-        columns=from_json(dataset["columns_json"], []),
+        columns=columns,
         sample_rows=from_json(dataset["sample_rows_json"], []),
         available_sheets=from_json(dataset["available_sheets_json"], []),
         selected_sheet=dataset["selected_sheet"],

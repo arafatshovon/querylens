@@ -55,11 +55,15 @@ def job_result_to_chat_text(job: dict[str, Any]) -> str:
     answer_text = result.get("answer_text")
     answer_type = result.get("answer_type")
     dataframe_preview = result.get("dataframe_preview")
+    key_points = result.get("key_points") or []
     charts = result.get("charts") or []
 
     if answer_text:
         prefix = "**Answer:** " if answer_type in {"number", "string"} else ""
         parts.append(f"{prefix}{answer_text}")
+
+    if key_points:
+        parts.append("Key points:\n" + "\n".join(f"- {point}" for point in key_points))
 
     if dataframe_preview:
         row_count = dataframe_preview.get("row_count") or len(dataframe_preview.get("rows") or [])

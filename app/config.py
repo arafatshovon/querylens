@@ -4,6 +4,11 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
 
 os.environ.setdefault("MPLBACKEND", "Agg")
 os.environ.setdefault("MPLCONFIGDIR", str(Path("storage") / "matplotlib"))
@@ -15,6 +20,9 @@ class Settings:
     storage_dir: Path = Path("storage")
     sqlite_path: Path = Path("storage/querylens.db")
     database_url: str | None = None
+    redis_url: str = "redis://localhost:6379/0"
+    job_lease_seconds: int = 900
+    dispatcher_poll_seconds: float = 1.0
     max_upload_bytes: int = 100 * 1024 * 1024
     sample_rows: int = 50
     max_lida_rows: int = 5000
@@ -43,6 +51,9 @@ def get_settings() -> Settings:
         storage_dir=storage_dir,
         sqlite_path=Path(os.getenv("SQLITE_PATH", str(storage_dir / "querylens.db"))),
         database_url=database_url,
+        redis_url=os.getenv("REDIS_URL", "redis://localhost:6379/0"),
+        job_lease_seconds=int(os.getenv("JOB_LEASE_SECONDS", "900")),
+        dispatcher_poll_seconds=float(os.getenv("DISPATCHER_POLL_SECONDS", "1")),
         max_upload_bytes=int(os.getenv("MAX_UPLOAD_BYTES", str(100 * 1024 * 1024))),
         sample_rows=int(os.getenv("SAMPLE_ROWS", "50")),
         max_lida_rows=int(os.getenv("MAX_LIDA_ROWS", "5000")),

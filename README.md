@@ -1,58 +1,104 @@
-### Project QueryLens
-### Inprogress
+# QueryLens
 
-## Dataframe Chat Service
+QueryLens lets users ask questions about uploaded CSV and Excel files. PandasAI
+produces the answer; dataframe answers include concise key points. LIDA creates
+a chart when the prompt requests visualization.
 
-FastAPI service for uploading CSV/XLSX datasets and answering chat questions with PandasAI. If a prompt needs a visualization, the service generates a LIDA chart first and falls back to a PandasAI chart if LIDA fails.
+## Run With Docker
 
-### Run locally
+Set `OPENAI_API_KEY` in `.env`, then run:
 
 ```bash
-pip install -r requirements.txt
+docker compose up --build -d
+```
+
+- Gradio: http://localhost:7860
+- Swagger: http://localhost:8000/docs
+- PostgreSQL stores datasets, messages, jobs, answers, and artifact metadata.
+- Redis transports job IDs; it is not the source of truth for job results.
+- The dispatcher publishes committed PostgreSQL outbox jobs to Redis.
+- Celery workers execute file preparation, PandasAI, and optional LIDA tasks.
+- API and workers share `./storage` for uploaded files and generated artifacts.
+
+Check service state and logs with:
+
+```bash
+docker compose ps
+docker compose logs -f api worker dispatcher
+```
+
+Stopping the services with `docker compose down` preserves the database and
+Redis volumes and the `./storage` directory. Do not use `down -v` unless you
+intend to remove the database and queue volumes.
+
+## Request Flow
+
+1. `POST /datasets/upload` stores the upload and creates a preparation job. The
+   worker validates/parses the selected CSV or Excel sheet, writes a normalized
+   CSV, and saves basic row/column counts plus a bounded preview.
+2. Create a chat with `POST /chat-sessions` and the returned `dataset_id`.
+3. Send a question to `POST /chat-sessions/{chat_session_id}/messages`. The API
+   atomically saves the user message, job, and dispatch-outbox row, then returns
+   `202` with a `job_id`.
+4. The dispatcher sends only the job ID through Redis. A Celery worker loads the
+   durable job input from PostgreSQL, resolves recent follow-up context, and
+   runs PandasAI over the full normalized dataset.
+5. If PandasAI returns a dataframe, QueryLens summarizes its bounded preview
+   into up to five key points. If the prompt requests a visualization, LIDA
+   generates a chart after the data answer. Chart/key-point failures leave the
+   usable answer available and add a warning.
+6. The worker saves the result, assistant message, and artifacts to PostgreSQL
+   and shared storage. Gradio polls `GET /jobs/{job_id}` and displays the answer,
+   key points, dataframe preview, and any chart.
+
+Job statuses remain `queued`, `running`, `succeeded`, or `failed`. PostgreSQL is
+authoritative; the outbox allows dispatch to recover if the API or dispatcher
+restarts. A worker lease and heartbeat allow recovery of jobs interrupted by a
+worker/container failure. Duplicate deliveries are ignored after a job has
+already been claimed or completed, and stable IDs prevent duplicate assistant
+messages and artifacts.
+
+Recent completed question-answer turns are used to resolve follow-up questions.
+The original question remains in chat history, and the job result includes the
+resolved prompt/context metadata. Each chat remains tied to its uploaded dataset.
+
+## Results
+
+`GET /jobs/{job_id}` returns the job result. Its main fields include:
+
+- `answer_type`: `string`, `number`, or `dataframe`
+- `answer_text`: direct PandasAI answer
+- `key_points`: concise observations for dataframe results
+- `dataframe_preview`: bounded display preview, when applicable
+- `artifacts`: downloadable dataframe CSVs and generated charts
+- `charts`: chart metadata and image URLs, when requested
+- `warnings`: partial failures that did not prevent returning the answer
+
+Use `GET /chat-sessions/{chat_session_id}` to reload saved messages and linked
+artifacts. Use `GET /artifacts/{artifact_id}` to retrieve an artifact; requests
+must use the same owner/workspace identity as upload and chat creation. The
+development defaults are `owner-id: local-user` and
+`workspace-id: local-workspace`.
+
+## Dataset Preparation
+
+Preparation retains only what is needed to load the data safely and consistently:
+supported extension and upload-size checks, empty-file/sheet checks, Excel sheet
+selection, normalized CSV output, basic row/column counts, and a bounded preview.
+It does not compute per-column null counts, cardinalities, ranges, or inferred
+business rules. LIDA's bounded input is prepared separately for chart generation;
+PandasAI reads the full normalized CSV for answers.
+
+## Local Development
+
+Install dependencies and set database, Redis, storage, and model environment
+variables. Start the API, dispatcher, and Celery worker in separate terminals:
+
+```bash
 uvicorn app.main:app --reload
+python -m app.dispatcher
+celery -A app.task_queue:celery_app worker --pool=prefork --concurrency=2 --queues=querylens.jobs --loglevel=INFO
 ```
 
-Set `OPENAI_API_KEY` in `.env` before calling the chat or visualization endpoints.
-
-### Run with Docker
-
-```bash
-docker compose up --build
-```
-
-The compose stack starts:
-
-- `api`: FastAPI app on `http://127.0.0.1:8000`
-- `gradio`: temporary demo frontend on `http://127.0.0.1:7860`
-- `postgres`: PostgreSQL 16 for metadata
-- `querylens_storage`: Docker volume for uploads, prepared files, and generated chart artifacts
-
-The app uses this database URL in Docker:
-
-```text
-postgresql+psycopg://querylens:querylens@postgres:5432/querylens
-```
-
-The Gradio demo calls the API service through:
-
-```text
-http://api:8000
-```
-
-### Main endpoints
-
-- `POST /datasets/upload` uploads a CSV/XLSX file and starts a profiling job.
-- `GET /datasets/{dataset_id}` returns schema, inferred profiles, sample rows, and status.
-- `POST /chat-sessions` creates a chat session for a dataset.
-- `GET /chat-sessions` lists previous chat sessions for the current `X-User-Id` / `X-Workspace-Id`.
-- `GET /chat-sessions/{chat_session_id}` returns dataset metadata, message history, and linked artifacts.
-- `POST /chat-sessions/{chat_session_id}/messages` adds a user question and starts an async PandasAI QA job. The router adds LIDA chart generation when the prompt asks for a chart, trend, comparison, dashboard, or similar visual output.
-- `POST /datasets/{dataset_id}/visualizations` starts the full graph pipeline from a user prompt. The job profiles the dataset if needed, creates or reuses the cached LIDA summary, builds a prompt-based goal, and generates chart artifacts.
-- `GET /jobs/{job_id}` returns job status/result.
-- `GET /artifacts/{artifact_id}` serves generated chart images.
-
-Chat job results include `answer_text`, `answer_type`, `answer_engine`, `needs_visualization`, `charts`, `dataframe_preview`, `artifacts`, `pandasai_code`, and `warnings`.
-
-For follow-up questions, the chat job loads the latest completed question-answer pairs, resolves references into a standalone internal prompt, and then sends that prompt through PandasAI and optional LIDA visualization. The original user message remains unchanged in chat history. Job results and message metadata include `original_prompt`, `resolved_prompt`, and `context_resolution`.
-
-The direct dataset visualization endpoint is kept for compatibility and remains LIDA-focused. New UI work should use the chat-session message endpoint.
+Docker Compose is the recommended development path because it supplies
+PostgreSQL, Redis, and shared upload/artifact storage.

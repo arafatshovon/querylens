@@ -8,16 +8,6 @@ JobStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
 DatasetStatus = Literal["uploaded", "profiling", "ready", "failed"]
 
 
-class ColumnProfile(BaseModel):
-    name: str
-    dtype: str
-    null_count: int
-    non_null_count: int
-    cardinality: int
-    min: Any | None = None
-    max: Any | None = None
-
-
 class DatasetResponse(BaseModel):
     dataset_id: str
     filename: str
@@ -25,7 +15,7 @@ class DatasetResponse(BaseModel):
     summary_status: JobStatus | None = None
     row_count: int | None = None
     column_count: int | None = None
-    columns: list[ColumnProfile] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
     sample_rows: list[dict[str, Any]] = Field(default_factory=list)
     available_sheets: list[str] = Field(default_factory=list)
     selected_sheet: str | None = None

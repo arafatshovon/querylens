@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import logging
+import json
 import shutil
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import pandas as pd
 from fastapi.encoders import jsonable_encoder
@@ -24,8 +25,22 @@ class PandasAIAdapter:
         self.repo = repo
 
     def answer(self, dataset: dict[str, Any], job_id: str, prompt: str) -> dict[str, Any]:
-        response, code = self._chat(dataset["lida_path"], prompt)
-        return self._normalize_response(dataset, job_id, response, code, prompt)
+        response, code = self._chat(dataset["prepared_path"], prompt)
+        result = self._normalize_response(dataset, job_id, response, code, prompt)
+        if result.get("answer_type") == "dataframe":
+            preview = result["dataframe_preview"]
+            if preview.get("row_count", 0) and preview.get("rows"):
+                try:
+                    result["key_points"] = self._summarize_dataframe(prompt, preview)
+                except Exception as exc:
+                    logger.exception("Could not summarize PandasAI dataframe result. job_id=%s", job_id)
+                    result["key_points"] = []
+                    result["warnings"].append(
+                        f"Could not generate dataframe key points ({exc.__class__.__name__}); the table is still available."
+                    )
+            else:
+                result["key_points"] = []
+        return result
 
     def chart(self, dataset: dict[str, Any], job_id: str, prompt: str) -> dict[str, Any]:
         chart_prompt = (
@@ -33,7 +48,7 @@ class PandasAIAdapter:
             "Do not add a chart title, figure title, subtitle, or axes title; leave the chart untitled. "
             f"Request: {prompt}"
         )
-        response, code = self._chat(dataset["lida_path"], chart_prompt)
+        response, code = self._chat(dataset["prepared_path"], chart_prompt)
         result = self._normalize_response(dataset, job_id, response, code, chart_prompt)
         return {
             "charts": result.get("charts", []),
@@ -81,6 +96,42 @@ class PandasAIAdapter:
                 f"Last code: {code or 'not generated'}"
             )
         return response, code
+
+    def _summarize_dataframe(self, prompt: str, preview: dict[str, Any]) -> list[str]:
+        if not self.settings.openai_api_key:
+            raise RuntimeError("OPENAI_API_KEY is required to summarize dataframe results.")
+        from openai import OpenAI
+
+        client = OpenAI(api_key=self.settings.openai_api_key)
+        response = client.chat.completions.create(
+            model=self.settings.openai_model,
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Summarize only the supplied dataframe result for the user's question. "
+                        "Do not infer facts not shown in the table. Return JSON with one key, "
+                        "key_points, containing at most 5 concise strings. If the preview is "
+                        "truncated, do not claim the preview is the complete result."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": json.dumps(
+                        {"question": prompt, "dataframe_preview": preview},
+                        default=str,
+                        ensure_ascii=True,
+                    ),
+                },
+            ],
+        )
+        payload = json.loads(response.choices[0].message.content or "{}")
+        points = payload.get("key_points", [])
+        if not isinstance(points, list) or any(not isinstance(point, str) for point in points):
+            raise ValueError("The key-point response did not match the expected structure.")
+        return [point.strip() for point in points[:5] if point.strip()]
 
     def preflight(self, live: bool = False) -> dict[str, Any]:
         if not self.settings.openai_api_key:
@@ -193,7 +244,7 @@ class PandasAIAdapter:
         }
 
     def _persist_dataframe(self, dataset: dict[str, Any], job_id: str, dataframe: pd.DataFrame, prompt: str) -> dict[str, Any]:
-        artifact_id = uuid4().hex
+        artifact_id = uuid5(NAMESPACE_URL, f"querylens:dataframe:{job_id}").hex
         artifact_dir = self.storage.artifact_dir(dataset["id"], job_id)
         path = artifact_dir / "pandasai-dataframe.csv"
         dataframe.to_csv(path, index=False)
@@ -230,7 +281,7 @@ class PandasAIAdapter:
         if not source.exists():
             return None
 
-        artifact_id = uuid4().hex
+        artifact_id = uuid5(NAMESPACE_URL, f"querylens:pandasai-chart:{job_id}").hex
         artifact_dir = self.storage.artifact_dir(dataset["id"], job_id)
         suffix = source.suffix or ".png"
         path = artifact_dir / f"pandasai-chart{suffix}"

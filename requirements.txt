@@ -16,3 +16,4 @@ tiktoken
 sqlalchemy
 psycopg[binary]
 pandasai-litellm
+celery[redis]>=5.4,<6

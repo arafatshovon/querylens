@@ -18,10 +18,13 @@ def compose_assistant_response(
     artifacts = [*answer.get("artifacts", []), *chart_result.get("artifacts", [])]
 
     answer_text = answer.get("answer_text") or "I generated a response for your question."
+    content_parts = [answer_text]
+    key_points = answer.get("key_points") or []
+    if key_points:
+        content_parts.append("Key points:\n" + "\n".join(f"- {point}" for point in key_points))
     if charts and "chart" not in answer_text.lower():
-        content = f"{answer_text}\n\nI also generated {len(charts)} chart(s) for this question."
-    else:
-        content = answer_text
+        content_parts.append(f"I also generated {len(charts)} chart(s) for this question.")
+    content = "\n\n".join(content_parts)
 
     metadata = {
         "prompt": prompt,
@@ -43,6 +46,7 @@ def compose_assistant_response(
         "needs_visualization": route.get("needs_visualization", False),
         "charts": charts,
         "dataframe_preview": answer.get("dataframe_preview"),
+        "key_points": key_points,
         "artifacts": artifacts,
         "pandasai_code": answer.get("pandasai_code") or chart_result.get("pandasai_code"),
         "warnings": warnings,

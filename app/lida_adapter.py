@@ -4,7 +4,7 @@ import base64
 import os
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import NAMESPACE_URL, uuid5
 
 import pandas as pd
 from fastapi.encoders import jsonable_encoder
@@ -84,7 +84,7 @@ class LidaAdapter:
         if not raster:
             return None
         image_bytes = base64.b64decode(raster) if isinstance(raster, str) else raster
-        artifact_id = uuid4().hex
+        artifact_id = uuid5(NAMESPACE_URL, f"querylens:chart:{job_id}:{index}").hex
         path = artifact_dir / f"chart-{index}.png"
         path.write_bytes(image_bytes)
         metadata = {

@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Callable
-from uuid import uuid4
-
-from fastapi import BackgroundTasks
+from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from .config import Settings
 from .context_resolver import ContextResolver
@@ -38,12 +36,11 @@ class JobRunner:
 
     def enqueue(
         self,
-        background_tasks: BackgroundTasks,
         job_type: str,
         owner_id: str,
         workspace_id: str,
         dataset_id: str | None,
-        handler: Callable[[str], None],
+        request: dict[str, Any] | None = None,
         chat_session_id: str | None = None,
         user_message_id: str | None = None,
     ) -> str:
@@ -57,10 +54,31 @@ class JobRunner:
                 "owner_id": owner_id,
                 "workspace_id": workspace_id,
                 "job_type": job_type,
+                "request_json": request or {},
             }
         )
-        background_tasks.add_task(handler, job_id)
         return job_id
+
+    def execute_job(self, job_id: str) -> None:
+        job, _ = self._job_dataset(job_id)
+        if not job:
+            return
+        request = from_json(job.get("request_json"), {})
+        if not request.get("prompt") and job.get("user_message_id"):
+            user_message = self.repo.get_chat_message(job["user_message_id"])
+            request["prompt"] = user_message.get("content", "") if user_message else ""
+        if job["job_type"] == "profile_dataset":
+            self.profile_dataset(job_id)
+        elif job["job_type"] == "chat_qa":
+            self.answer_chat_message_with_pipeline(
+                job_id, request.get("prompt", ""), request.get("library")
+            )
+        elif job["job_type"] == "lida_visualization":
+            self.visualize_with_pipeline(
+                job_id, request.get("prompt", ""), request.get("library")
+            )
+        else:
+            self._fail(job_id, "Job failed.", ValueError(f"Unknown job type: {job['job_type']}"))
 
     def profile_dataset(self, job_id: str) -> None:
         job = self.repo.get_job(job_id)
@@ -157,14 +175,8 @@ class JobRunner:
                         "fallback_used": False,
                     }
                 except Exception as exc:
-                    logger.exception("LIDA chart generation failed; falling back to PandasAI. job_id=%s", job_id)
-                    warnings.append(f"LIDA chart generation failed; used PandasAI fallback. {exc.__class__.__name__}: {exc}")
-                    fallback = self.pandasai.chart(dataset, job_id, resolved_prompt)
-                    chart_result = {
-                        **fallback,
-                        "chart_engine": "pandasai",
-                        "fallback_used": True,
-                    }
+                    logger.exception("LIDA chart generation failed. job_id=%s", job_id)
+                    warnings.append(f"LIDA chart generation failed; the PandasAI answer is still available. {exc.__class__.__name__}: {exc}")
 
             composed = compose_assistant_response(
                 prompt=resolved_prompt,
@@ -206,7 +218,7 @@ class JobRunner:
         if not job.get("chat_session_id"):
             return result
 
-        assistant_message_id = uuid4().hex
+        assistant_message_id = uuid5(NAMESPACE_URL, f"querylens:assistant:{job['id']}").hex
         content = content or f"Generated visualization for: {prompt}"
         metadata = metadata or {
             "prompt": prompt,
@@ -285,7 +297,7 @@ class JobRunner:
         self.repo.update_job(job_id, status="running", progress=10, started_at=utcnow(), error=None)
 
     def _succeed(self, job_id: str, result: dict[str, Any]) -> None:
-        self.repo.update_job(job_id, status="succeeded", progress=100, result_json=to_json(result), completed_at=utcnow(), error=None)
+        self.repo.update_job(job_id, status="succeeded", progress=100, result_json=to_json(result), completed_at=utcnow(), error=None, lease_expires_at=None)
 
     def _fail(self, job_id: str, public_error: str, exc: Exception) -> None:
         logger.exception("%s job_id=%s", public_error, job_id)
@@ -295,4 +307,5 @@ class JobRunner:
             progress=100,
             error=f"{public_error} {exc.__class__.__name__}: {exc}",
             completed_at=utcnow(),
+            lease_expires_at=None,
         )

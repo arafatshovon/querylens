@@ -39,36 +39,11 @@ def prepare_dataset(file_path: Path, dataset_id: str, settings: Settings, sheet_
         "lida_path": str(lida_path),
         "row_count": int(len(df)),
         "column_count": int(len(df.columns)),
-        "columns": profile_columns(df),
+        "columns": [str(column) for column in df.columns],
         "sample_rows": clean_records(df.head(settings.sample_rows)),
         "available_sheets": available_sheets,
         "selected_sheet": selected_sheet,
     }
-
-
-def profile_columns(df: pd.DataFrame) -> list[dict[str, Any]]:
-    profiles: list[dict[str, Any]] = []
-    for name in df.columns:
-        series = df[name]
-        non_null = series.dropna()
-        minimum = None
-        maximum = None
-        if not non_null.empty and (pd.api.types.is_numeric_dtype(series) or pd.api.types.is_datetime64_any_dtype(series)):
-            minimum = non_null.min()
-            maximum = non_null.max()
-
-        profiles.append(
-            {
-                "name": str(name),
-                "dtype": str(series.dtype),
-                "null_count": int(series.isna().sum()),
-                "non_null_count": int(non_null.shape[0]),
-                "cardinality": int(series.nunique(dropna=True)),
-                "min": normalize_value(minimum),
-                "max": normalize_value(maximum),
-            }
-        )
-    return profiles
 
 
 def clean_records(df: pd.DataFrame) -> list[dict[str, Any]]:
