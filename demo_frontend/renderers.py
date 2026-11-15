@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 
@@ -30,17 +30,23 @@ def dataset_preview_to_df(dataset: dict[str, Any] | None, limit: int = 30) -> pd
     return pd.DataFrame(rows[:limit])
 
 
-ChatMessage = dict[str, str]
+ChatMessage = dict[str, Any]
 ChatHistory = list[ChatMessage]
 
 
-def messages_to_chat_history(messages: list[dict[str, Any]] | None) -> ChatHistory:
+def messages_to_chat_history(
+    messages: list[dict[str, Any]] | None,
+    assistant_content: Callable[[dict[str, Any]], Any] | None = None,
+) -> ChatHistory:
     history: ChatHistory = []
     for message in messages or []:
         role = message.get("role")
         if role not in {"user", "assistant"}:
             continue
-        history.append({"role": role, "content": str(message.get("content") or "")})
+        content = str(message.get("content") or "")
+        if role == "assistant" and assistant_content:
+            content = assistant_content(message)
+        history.append({"role": role, "content": content})
     return history
 
 
@@ -68,10 +74,10 @@ def job_result_to_chat_text(job: dict[str, Any]) -> str:
     if dataframe_preview:
         row_count = dataframe_preview.get("row_count") or len(dataframe_preview.get("rows") or [])
         column_count = len(dataframe_preview.get("columns") or [])
-        parts.append(f"Returned a dataframe with {row_count} row(s) and {column_count} column(s). See the table below.")
+        parts.append(f"Returned a dataframe with {row_count} row(s) and {column_count} column(s). The preview is included here.")
 
     if charts:
-        parts.append(f"Generated {len(charts)} chart(s). See the chart panel below.")
+        parts.append(f"Generated {len(charts)} chart(s), included with this reply.")
 
     warnings = result.get("warnings") or []
     if warnings:
@@ -89,15 +95,6 @@ def job_result_to_dataframe(result: dict[str, Any] | None) -> pd.DataFrame:
     return pd.DataFrame(columns=columns)
 
 
-def job_result_to_image_urls(result: dict[str, Any] | None) -> list[str]:
-    urls: list[str] = []
-    for chart in (result or {}).get("charts") or []:
-        url = chart.get("image_url") or chart.get("url")
-        if url:
-            urls.append(url)
-    return urls
-
-
 def job_result_to_artifact_links(result: dict[str, Any] | None, base_url: str) -> str:
     links: list[str] = []
     for artifact in (result or {}).get("artifacts") or []:
@@ -105,6 +102,55 @@ def job_result_to_artifact_links(result: dict[str, Any] | None, base_url: str) -
         if not url:
             continue
         href = url if url.startswith(("http://", "https://")) else f"{base_url.rstrip('/')}{url}"
-        title = artifact.get("title") or artifact.get("artifact_type") or artifact.get("format") or "artifact"
+        metadata = artifact.get("metadata") or {}
+        title = (
+            artifact.get("title")
+            or metadata.get("title")
+            or artifact.get("artifact_type")
+            or artifact.get("format")
+            or metadata.get("format")
+            or "artifact"
+        )
         links.append(f"- [{title}]({href})")
     return "### Downloads\n" + "\n".join(links) if links else ""
+
+
+def assistant_chat_content(
+    text: str,
+    *,
+    dataframe_preview: dict[str, Any] | None = None,
+    chart_images: list[tuple[Any, str | None]] | None = None,
+    download_links: str = "",
+    gradio_module: Any | None = None,
+) -> str | list[Any]:
+    components: list[Any] = [text] if text else []
+    if dataframe_preview is not None:
+        dataframe = job_result_to_dataframe({"dataframe_preview": dataframe_preview})
+        if gradio_module is None:
+            import gradio as gradio_module
+        components.append(
+            gradio_module.Dataframe(
+                value=dataframe,
+                label="Answer table",
+                interactive=False,
+                wrap=True,
+                max_height=420,
+            )
+        )
+    for image, title in chart_images or []:
+        if gradio_module is None:
+            import gradio as gradio_module
+        components.append(
+            gradio_module.Image(
+                value=image,
+                label=title,
+                interactive=False,
+            )
+        )
+    if download_links:
+        if gradio_module is None:
+            import gradio as gradio_module
+        components.append(gradio_module.Markdown(download_links))
+    if not components:
+        return "I generated a response for your question."
+    return components if len(components) > 1 else components[0]

@@ -64,6 +64,7 @@ services:
     command: ["python", "-m", "demo_frontend.gradio_app"]
     environment:
       QUERYLENS_API_BASE_URL: http://api:8000
+      QUERYLENS_PUBLIC_API_BASE_URL: ${QUERYLENS_PUBLIC_API_BASE_URL:-http://127.0.0.1:8000}
       GRADIO_SERVER_PORT: 7860
     restart: unless-stopped
     ports:
