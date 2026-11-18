@@ -20,6 +20,24 @@ from demo_frontend.renderers import (
 
 DEFAULT_API_BASE_URL = os.getenv("QUERYLENS_API_BASE_URL", "http://127.0.0.1:8000")
 PUBLIC_API_BASE_URL = os.getenv("QUERYLENS_PUBLIC_API_BASE_URL", "http://127.0.0.1:8000")
+CHAT_FULLSCREEN_JS = """() => {
+    if (window.queryLensFullscreenListener) return;
+    window.queryLensFullscreenListener = true;
+    document.addEventListener("click", async (event) => {
+        const action = event.target.closest("a");
+        if (!action || !action.textContent.includes("View full size")) return;
+        const imageLink = action.previousElementSibling?.previousElementSibling;
+        const image = imageLink?.querySelector("img");
+        if (!image) return;
+        event.preventDefault();
+        try {
+            if (document.fullscreenElement) await document.exitFullscreen();
+            else await image.requestFullscreen();
+        } catch {
+            window.open(image.src, "_blank", "noopener");
+        }
+    });
+}"""
 
 
 def _client(api_base_url: str) -> QueryLensApiClient:
@@ -106,6 +124,7 @@ def handle_send(prompt: str, dataset_id: str | None, chat_session_id: str | None
 
 def build_ui() -> gr.Blocks:
     with gr.Blocks(title="QueryLens Demo") as demo:
+        demo.load(js=CHAT_FULLSCREEN_JS)
         dataset_id_state = gr.State(None)
         chat_session_id_state = gr.State(None)
         chat_history_state = gr.State([])
