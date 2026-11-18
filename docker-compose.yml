@@ -23,7 +23,8 @@ services:
     environment: *app-environment
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      # Container listens on 8000 (uvicorn in Dockerfile); publish it on 7861.
+      - "7861:8000"
     volumes:
       - ./storage:/app/storage
     depends_on:
@@ -79,9 +80,13 @@ services:
       POSTGRES_USER: querylens
       POSTGRES_PASSWORD: querylens
     ports:
-      - "5432:5432"
+      # Host 5432 is taken by another container on this shared host.
+      # Internal access stays postgres:5432, so only the published port changes.
+      - "5433:5432"
+    # NOTE: OPA authz denies named volumes for managed (non-root) users.
+    # Use a bind mount inside /mnt/storage1/production_deployment instead.
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      - ./postgres_data:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U querylens -d querylens"]
       interval: 5s
@@ -92,14 +97,11 @@ services:
     image: redis:7.4-alpine
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     restart: unless-stopped
+    # Bind mount, not a named volume (denied by the OPA authz policy).
     volumes:
-      - redis_data:/data
+      - ./redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 5s
       retries: 10
-
-volumes:
-  postgres_data:
-  redis_data:
