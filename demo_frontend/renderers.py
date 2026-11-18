@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Callable
+from typing import Any
 
 import pandas as pd
 
@@ -36,17 +36,26 @@ ChatHistory = list[ChatMessage]
 
 def messages_to_chat_history(
     messages: list[dict[str, Any]] | None,
-    assistant_content: Callable[[dict[str, Any]], Any] | None = None,
+    public_api_base_url: str = "",
 ) -> ChatHistory:
     history: ChatHistory = []
     for message in messages or []:
         role = message.get("role")
         if role not in {"user", "assistant"}:
             continue
-        content = str(message.get("content") or "")
-        if role == "assistant" and assistant_content:
-            content = assistant_content(message)
-        history.append({"role": role, "content": content})
+        entry: ChatMessage = {"role": role, "content": str(message.get("content") or "")}
+        if role == "assistant":
+            metadata = message.get("metadata") or {}
+            answer = metadata.get("answer") or {}
+            artifacts = message.get("artifacts") or []
+            entry["content"] = _assistant_markdown(
+                entry["content"],
+                answer.get("dataframe_preview"),
+                _chart_artifacts(metadata, artifacts),
+                artifacts,
+                public_api_base_url,
+            )
+        history.append(entry)
     return history
 
 
@@ -74,16 +83,103 @@ def job_result_to_chat_text(job: dict[str, Any]) -> str:
     if dataframe_preview:
         row_count = dataframe_preview.get("row_count") or len(dataframe_preview.get("rows") or [])
         column_count = len(dataframe_preview.get("columns") or [])
-        parts.append(f"Returned a dataframe with {row_count} row(s) and {column_count} column(s). The preview is included here.")
+        parts.append(f"Returned a dataframe with {row_count} row(s) and {column_count} column(s). The table preview follows.")
 
     if charts:
-        parts.append(f"Generated {len(charts)} chart(s), included with this reply.")
+        parts.append(f"Generated {len(charts)} chart(s):")
 
     warnings = result.get("warnings") or []
     if warnings:
         parts.append("Warnings:\n" + "\n".join(f"- {warning}" for warning in warnings))
 
     return "\n\n".join(parts) or "I generated a response for your question."
+
+
+def job_result_to_chat_history_item(job: dict[str, Any], public_api_base_url: str = "") -> ChatMessage:
+    result = job.get("result") or {}
+    if job.get("status") != "succeeded":
+        return {"role": "assistant", "content": job_result_to_chat_text(job)}
+    artifacts = result.get("artifacts") or []
+    charts = _chart_artifacts(result, artifacts)
+    return {
+        "role": "assistant",
+        "content": _assistant_markdown(
+            job_result_to_chat_text(job),
+            result.get("dataframe_preview"),
+            charts,
+            artifacts,
+            public_api_base_url,
+        ),
+    }
+
+
+def _chart_artifacts(result: dict[str, Any], artifacts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    charts = list(result.get("charts") or [])
+    seen = {chart.get("artifact_id") for chart in charts if chart.get("artifact_id")}
+    for artifact in artifacts:
+        if artifact.get("artifact_type") != "chart" and not str(artifact.get("mime_type", "")).startswith("image/"):
+            continue
+        artifact_id = artifact.get("artifact_id")
+        if artifact_id and artifact_id in seen:
+            continue
+        metadata = artifact.get("metadata") or {}
+        charts.append(
+            {
+                **artifact,
+                "image_url": artifact.get("image_url") or artifact.get("url"),
+                "title": artifact.get("title") or metadata.get("title"),
+            }
+        )
+        if artifact_id:
+            seen.add(artifact_id)
+    return charts
+
+
+def _assistant_markdown(
+    text: str,
+    dataframe_preview: dict[str, Any] | None,
+    charts: list[dict[str, Any]],
+    artifacts: list[dict[str, Any]],
+    public_api_base_url: str,
+) -> str:
+    parts = [text] if text else []
+    table = dataframe_preview_to_markdown(dataframe_preview)
+    if table:
+        parts.append(table)
+    for chart in charts:
+        url = chart.get("image_url") or chart.get("url")
+        if not url:
+            continue
+        href = url if url.startswith(("http://", "https://")) else f"{public_api_base_url.rstrip('/')}{url}"
+        title = str(chart.get("title") or chart.get("user_prompt") or "Generated chart")
+        alt_text = title.replace("[", "\\[").replace("]", "\\]")
+        parts.append(f"![{alt_text}]({href})")
+    downloads = job_result_to_artifact_links({"artifacts": artifacts}, public_api_base_url)
+    if downloads:
+        parts.append(downloads)
+    return "\n\n".join(parts)
+
+
+def dataframe_preview_to_markdown(preview: dict[str, Any] | None) -> str:
+    if not preview:
+        return ""
+    columns = [str(column) for column in preview.get("columns") or []]
+    rows = preview.get("rows") or []
+    if not columns:
+        return ""
+
+    def cell(value: Any) -> str:
+        if value is None:
+            return ""
+        return str(value).replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>")
+
+    lines = [
+        "| " + " | ".join(cell(column) for column in columns) + " |",
+        "| " + " | ".join("---" for _ in columns) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(cell(row.get(column)) for column in columns) + " |")
+    return "### Result table\n\n" + "\n".join(lines)
 
 
 def job_result_to_dataframe(result: dict[str, Any] | None) -> pd.DataFrame:
@@ -113,44 +209,3 @@ def job_result_to_artifact_links(result: dict[str, Any] | None, base_url: str) -
         )
         links.append(f"- [{title}]({href})")
     return "### Downloads\n" + "\n".join(links) if links else ""
-
-
-def assistant_chat_content(
-    text: str,
-    *,
-    dataframe_preview: dict[str, Any] | None = None,
-    chart_images: list[tuple[Any, str | None]] | None = None,
-    download_links: str = "",
-    gradio_module: Any | None = None,
-) -> str | list[Any]:
-    components: list[Any] = [text] if text else []
-    if dataframe_preview is not None:
-        dataframe = job_result_to_dataframe({"dataframe_preview": dataframe_preview})
-        if gradio_module is None:
-            import gradio as gradio_module
-        components.append(
-            gradio_module.Dataframe(
-                value=dataframe,
-                label="Answer table",
-                interactive=False,
-                wrap=True,
-                max_height=420,
-            )
-        )
-    for image, title in chart_images or []:
-        if gradio_module is None:
-            import gradio as gradio_module
-        components.append(
-            gradio_module.Image(
-                value=image,
-                label=title,
-                interactive=False,
-            )
-        )
-    if download_links:
-        if gradio_module is None:
-            import gradio as gradio_module
-        components.append(gradio_module.Markdown(download_links))
-    if not components:
-        return "I generated a response for your question."
-    return components if len(components) > 1 else components[0]

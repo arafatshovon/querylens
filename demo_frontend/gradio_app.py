@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import os
 from pathlib import Path
 from typing import Any
@@ -10,11 +11,9 @@ import pandas as pd
 from demo_frontend.api_client import QueryLensApiClient, QueryLensApiError
 from demo_frontend.renderers import (
     ChatHistory,
-    assistant_chat_content,
     dataset_info_to_markdown,
     dataset_preview_to_df,
-    job_result_to_artifact_links,
-    job_result_to_chat_text,
+    job_result_to_chat_history_item,
     messages_to_chat_history,
 )
 
@@ -38,47 +37,10 @@ def _file_path(file_value: Any) -> str:
     raise QueryLensApiError("Could not read the uploaded file path.")
 
 
-def _fetch_chart_images(client: QueryLensApiClient, charts: list[dict[str, Any]]) -> list[tuple[Any, str | None]]:
-    images = []
-    for chart in charts:
-        url = chart.get("image_url") or chart.get("url")
-        if not url:
-            continue
-        try:
-            images.append((client.fetch_artifact_image(url), chart.get("title")))
-        except Exception:
-            continue
-    return images
-
-
-def _job_result_to_chat_content(job: dict[str, Any], client: QueryLensApiClient) -> Any:
-    result = job.get("result") or {}
-    text = job_result_to_chat_text(job)
-    if job.get("status") != "succeeded":
-        return text
-    return assistant_chat_content(
-        text,
-        dataframe_preview=result.get("dataframe_preview"),
-        chart_images=_fetch_chart_images(client, result.get("charts") or []),
-        download_links=job_result_to_artifact_links(result, PUBLIC_API_BASE_URL),
-    )
-
-
-def _persisted_message_to_chat_content(message: dict[str, Any], client: QueryLensApiClient) -> Any:
-    metadata = message.get("metadata") or {}
-    answer = metadata.get("answer") or {}
-    artifacts = message.get("artifacts") or []
-    chart_artifacts = [
-        artifact for artifact in artifacts
-        if artifact.get("artifact_type") == "chart" or str(artifact.get("mime_type", "")).startswith("image/")
-    ]
-    links = job_result_to_artifact_links({"artifacts": artifacts}, PUBLIC_API_BASE_URL)
-    return assistant_chat_content(
-        str(message.get("content") or ""),
-        dataframe_preview=answer.get("dataframe_preview"),
-        chart_images=_fetch_chart_images(client, chart_artifacts),
-        download_links=links,
-    )
+def _render_chat_history(history: ChatHistory) -> ChatHistory:
+    # Chatbot messages are Markdown strings; nested Gradio components are not
+    # reliably rendered inside message bubbles across Gradio versions.
+    return [{"role": message["role"], "content": str(message.get("content", ""))} for message in history]
 
 
 def handle_upload(file_value: Any, api_base_url: str):
@@ -90,17 +52,14 @@ def handle_upload(file_value: Any, api_base_url: str):
         chat_session_id = session["chat_session_id"]
         session = client.wait_for_session_preview(chat_session_id)
         dataset = session.get("dataset") or {}
-        history = messages_to_chat_history(
-            session.get("messages"),
-            assistant_content=lambda message: _persisted_message_to_chat_content(message, client),
-        )
+        history = messages_to_chat_history(session.get("messages"), PUBLIC_API_BASE_URL)
         info = dataset_info_to_markdown(session)
         if dataset.get("status") != "ready":
             info += "\n\nDataset preview is not ready yet. You can still ask a question; the backend will profile inline if needed."
         return (
             info,
             dataset_preview_to_df(dataset),
-            history,
+            _render_chat_history(history),
             dataset_id,
             chat_session_id,
             history,
@@ -119,35 +78,30 @@ def handle_upload(file_value: Any, api_base_url: str):
 
 
 def handle_send(prompt: str, dataset_id: str | None, chat_session_id: str | None, history: ChatHistory, api_base_url: str):
-    history = list(history or [])
+    history = copy.deepcopy(history or [])
+    client = _client(api_base_url)
     prompt = (prompt or "").strip()
     if not dataset_id or not chat_session_id:
         history.append({"role": "assistant", "content": "Upload a dataset before asking a question."})
-        yield "", history, history
+        yield "", _render_chat_history(history), history
         return
     if len(prompt) < 3:
         history.append({"role": "assistant", "content": "Please enter a question with at least 3 characters."})
-        yield prompt, history, history
+        yield prompt, _render_chat_history(history), history
         return
 
     history.append({"role": "user", "content": prompt})
     history.append({"role": "assistant", "content": "Processing..."})
-    yield "", history, history
+    yield "", _render_chat_history(history), history
 
     try:
-        client = _client(api_base_url)
         job = client.create_chat_message(chat_session_id, prompt)
         job = client.poll_job(job["job_id"])
-        result = job.get("result") or {}
-        history[-1] = {"role": "assistant", "content": _job_result_to_chat_content(job, client)}
-        yield (
-            "",
-            history,
-            history,
-        )
+        history[-1] = job_result_to_chat_history_item(job, PUBLIC_API_BASE_URL)
+        yield "", _render_chat_history(history), history
     except Exception as exc:
         history[-1] = {"role": "assistant", "content": f"Failed to generate answer.\n\nError: {exc}"}
-        yield "", history, history
+        yield "", _render_chat_history(history), history
 
 
 def build_ui() -> gr.Blocks:
