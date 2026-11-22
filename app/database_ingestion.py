@@ -4,12 +4,13 @@ import logging
 import re
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
 import pandas as pd
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import Numeric, create_engine, inspect, text
 from sqlalchemy.engine import Engine
 from sqlalchemy.dialects.mssql import NVARCHAR
 
@@ -108,6 +109,106 @@ class DatabaseIngestion:
             raise RuntimeError("One or more report refreshes failed: " + "; ".join(errors))
         return result
 
+    def initialize_missing_tables(self, job_id: str) -> dict[str, Any]:
+        """Register target tables already present and load only missing reports."""
+        self._validate_schema()
+        for report in REPORT_TABLES:
+            self._set_initialization_state(report, "not_loaded", None)
+
+        engine: Engine | None = None
+        try:
+            engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True)
+            existing_tables = set(
+                inspect(engine).get_table_names(schema=self.settings.analytics_sqlserver_schema)
+            )
+        except Exception as exc:
+            message = f"Could not inspect target SQL Server tables: {exc.__class__.__name__}: {exc}"
+            for report in REPORT_TABLES:
+                self._set_initialization_state(report, "failed", message)
+            raise
+        finally:
+            if engine is not None:
+                engine.dispose()
+
+        results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for index, report in enumerate(REPORT_TABLES):
+            self.repo.update_job(job_id, progress=min(10 + index * 20, 85))
+            self._set_initialization_state(report, "initializing", None)
+            try:
+                if report.table_name in existing_tables:
+                    self._register_existing_table(report)
+                    action = "reused"
+                else:
+                    if not self.settings.source_sqlserver_url:
+                        raise RuntimeError("SOURCE_SQLSERVER_URL is not configured.")
+                    self._refresh_report(report)
+                    action = "loaded"
+                results.append({"table_key": report.key, "status": "ready", "action": action})
+            except Exception as exc:
+                logger.exception("Database report initialization failed. table=%s", report.key)
+                message = f"Initialization failed: {exc.__class__.__name__}: {exc}"
+                self._set_initialization_state(report, "failed", message)
+                errors.append(f"{report.key}: {exc.__class__.__name__}: {exc}")
+                results.append({"table_key": report.key, "status": "failed", "error": str(exc)})
+
+        result = {"tables": results, "initialized_missing_only": True}
+        if errors:
+            raise RuntimeError("One or more report tables could not be initialized: " + "; ".join(errors))
+        return result
+
+    def _refresh_report(self, report: ReportTable) -> None:
+        frame = self._extract_report(report)
+        if frame.empty and len(frame.columns) == 0:
+            raise RuntimeError(f"{report.procedure} returned no tabular result set.")
+        if report.key == "current_stock":
+            if "snapshot_date" in frame.columns:
+                raise RuntimeError("Procedure output already contains a snapshot_date column.")
+            frame.insert(0, "snapshot_date", date.today())
+            self._append_stock_snapshot(frame, report)
+        else:
+            self._replace_target_table(frame, report)
+        prepared = prepare_dataframe_preview(frame, self._dataset_id(report.key), self.settings)
+        self.repo.upsert_database_dataset(
+            self._dataset_row(report, frame, prepared, status="ready", error=None)
+        )
+
+    def _register_existing_table(self, report: ReportTable) -> None:
+        frame = self._read_target_preview(report, self.settings.max_lida_rows)
+        self._validate_schema()
+        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True)
+        try:
+            preparer = engine.dialect.identifier_preparer
+            table = (
+                f"{preparer.quote_identifier(self.settings.analytics_sqlserver_schema)}."
+                f"{preparer.quote_identifier(report.table_name)}"
+            )
+            with engine.connect() as conn:
+                row_count = int(conn.execute(text(f"SELECT COUNT_BIG(1) FROM {table}")).scalar_one())
+        finally:
+            engine.dispose()
+        prepared = prepare_dataframe_preview(frame, self._dataset_id(report.key), self.settings)
+        row = self._dataset_row(report, frame, prepared, status="ready", error=None)
+        row["row_count"] = row_count
+        self.repo.upsert_database_dataset(row)
+
+    def _set_initialization_state(self, report: ReportTable, status: str, error: str | None) -> None:
+        existing = self.repo.get_dataset(self._dataset_id(report.key))
+        self.repo.upsert_database_dataset({
+            "id": self._dataset_id(report.key),
+            "filename": report.title,
+            "original_path": (existing or {}).get("original_path") or "",
+            "prepared_path": (existing or {}).get("prepared_path"),
+            "lida_path": (existing or {}).get("lida_path"),
+            "status": status,
+            "source_table": report.key,
+            "row_count": (existing or {}).get("row_count"),
+            "column_count": (existing or {}).get("column_count"),
+            "columns_json": (existing or {}).get("columns_json", "[]"),
+            "sample_rows_json": (existing or {}).get("sample_rows_json", "[]"),
+            "error": error,
+        })
+
     def prepare_selected_dataset(self, table_key: str) -> dict[str, Any]:
         report = REPORT_BY_KEY.get(table_key)
         if not report:
@@ -166,14 +267,19 @@ class DatabaseIngestion:
 
     def _replace_target_table(self, frame: pd.DataFrame, report: ReportTable) -> None:
         self._validate_schema()
-        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True, fast_executemany=True)
+        dtypes = self._sql_dtypes(frame)
+        engine = create_engine(
+            self.settings.analytics_sqlserver_url,
+            pool_pre_ping=True,
+            fast_executemany=not self._has_decimal_sql_types(dtypes),
+        )
         stage = f"ql_stage_{report.key}_{uuid4().hex[:8]}"
         try:
             self._ensure_target_schema(engine)
             with engine.begin() as conn:
                 frame.to_sql(stage, conn, schema=self.settings.analytics_sqlserver_schema,
                              if_exists="fail", index=False, chunksize=1000, method=None,
-                             dtype=self._sql_dtypes(frame))
+                             dtype=dtypes)
                 preparer = engine.dialect.identifier_preparer
                 schema = preparer.quote_identifier(self.settings.analytics_sqlserver_schema)
                 target = preparer.quote_identifier(report.table_name)
@@ -185,14 +291,19 @@ class DatabaseIngestion:
 
     def _append_stock_snapshot(self, frame: pd.DataFrame, report: ReportTable) -> None:
         self._validate_schema()
-        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True, fast_executemany=True)
+        dtypes = self._sql_dtypes(frame)
+        engine = create_engine(
+            self.settings.analytics_sqlserver_url,
+            pool_pre_ping=True,
+            fast_executemany=not self._has_decimal_sql_types(dtypes),
+        )
         stage = f"ql_stage_stock_{uuid4().hex[:8]}"
         try:
             self._ensure_target_schema(engine)
             with engine.begin() as conn:
                 frame.to_sql(stage, conn, schema=self.settings.analytics_sqlserver_schema,
                              if_exists="fail", index=False, chunksize=1000, method=None,
-                             dtype=self._sql_dtypes(frame))
+                             dtype=dtypes)
                 preparer = engine.dialect.identifier_preparer
                 schema = preparer.quote_identifier(self.settings.analytics_sqlserver_schema)
                 target = preparer.quote_identifier(report.table_name)
@@ -238,11 +349,40 @@ class DatabaseIngestion:
 
     @staticmethod
     def _sql_dtypes(frame: pd.DataFrame) -> dict[str, Any]:
-        # Preserve Bangla and other Unicode values in the customer export.
-        return {
-            str(column): NVARCHAR(None)
-            for column in frame.select_dtypes(include=["object", "string"]).columns
-        }
+        """Preserve text as Unicode and give Decimal columns an exact SQL type."""
+        dtypes: dict[str, Any] = {}
+        for column in frame.select_dtypes(include=["object", "string"]).columns:
+            values = frame[column].dropna()
+            if values.empty or all(isinstance(value, str) for value in values):
+                # Preserve Bangla and other Unicode values in report exports.
+                dtypes[str(column)] = NVARCHAR(None)
+                continue
+
+            if all(
+                isinstance(value, (Decimal, int)) and not isinstance(value, bool)
+                for value in values
+            ):
+                decimals = [value if isinstance(value, Decimal) else Decimal(value) for value in values]
+                if any(not value.is_finite() for value in decimals):
+                    raise ValueError(f"Column {column!r} contains a non-finite decimal value.")
+                scale = max(max(0, -value.as_tuple().exponent) for value in decimals)
+                integer_digits = max(
+                    1 if value.is_zero() else max(0, value.copy_abs().adjusted() + 1)
+                    for value in decimals
+                )
+                precision = max(1, integer_digits + scale)
+                if precision > 38:
+                    raise ValueError(
+                        f"Column {column!r} needs decimal precision {precision}; "
+                        "SQL Server supports at most 38 digits."
+                    )
+                dtypes[str(column)] = Numeric(precision=precision, scale=scale)
+
+        return dtypes
+
+    @staticmethod
+    def _has_decimal_sql_types(dtypes: dict[str, Any]) -> bool:
+        return any(isinstance(sql_type, Numeric) for sql_type in dtypes.values())
 
     def _require_connections(self) -> None:
         if not self.settings.source_sqlserver_url:

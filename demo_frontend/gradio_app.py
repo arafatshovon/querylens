@@ -158,7 +158,11 @@ def handle_database_table_select(
     if selected is None or selected < 0 or selected >= len(table_catalog):
         return ("Select a report row first.", pd.DataFrame(), [], None, None, [], gr.update(interactive=False))
     try:
-        session = _client(api_base_url).select_database_table(table_catalog[selected]["table_key"])
+        report = table_catalog[selected]
+        if report.get("status") != "ready":
+            message = report.get("error") or "This report is still initializing. Try again when its status is ready."
+            return (f"### Report not ready\n{message}", pd.DataFrame(), [], None, None, [], gr.update(interactive=False))
+        session = _client(api_base_url).select_database_table(report["table_key"])
         dataset = session.get("dataset") or {}
         history = messages_to_chat_history(session.get("messages"), PUBLIC_API_BASE_URL)
         return (

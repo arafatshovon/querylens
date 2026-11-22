@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -31,6 +32,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+logger = logging.getLogger(__name__)
+
 
 def create_app(
     settings: Settings | None = None,
@@ -54,6 +57,23 @@ def create_app(
     app.state.runner = runner
     app.state.pandasai = pandasai
     app.state.context_resolver = resolver
+
+    @app.on_event("startup")
+    def enqueue_database_initialization() -> None:
+        if not settings.analytics_sqlserver_url:
+            logger.info("Skipping automatic SQL Server initialization; target connection is not configured.")
+            return
+        owner_id = "local-user"
+        workspace_id = "local-workspace"
+        if repo.has_active_job("database_initialize", owner_id, workspace_id):
+            return
+        job_id = runner.enqueue(
+            "database_initialize",
+            owner_id,
+            workspace_id,
+            None,
+        )
+        logger.info("Queued automatic database table initialization. job_id=%s", job_id)
 
     @app.get("/health")
     def health() -> dict:

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Literal
 
 from dotenv import load_dotenv
+from sqlalchemy.engine import URL
 
 
 load_dotenv()
@@ -52,6 +53,21 @@ def get_settings() -> Settings:
     database_url = os.getenv("DATABASE_URL")
     if database_url and "://" not in database_url:
         database_url = None
+
+    source_sqlserver_url = os.getenv("SOURCE_SQLSERVER_URL") or _build_sqlserver_url(
+        username=os.getenv("DB2_USERNAME"),
+        password=os.getenv("DB2_PASSWORD"),
+        host=os.getenv("DB2_HOST", "192.168.100.56"),
+        port=os.getenv("DB2_PORT", "1433"),
+        database=os.getenv("DB2_DATABASE", "BoomHP"),
+    )
+    analytics_sqlserver_url = os.getenv("ANALYTICS_SQLSERVER_URL") or _build_sqlserver_url(
+        username=os.getenv("USERNAME"),
+        password=os.getenv("PASSWORD"),
+        host=os.getenv("ANALYTICS_SQLSERVER_HOST", "192.168.100.129"),
+        port=os.getenv("ANALYTICS_SQLSERVER_PORT") or os.getenv("PORT", "1433"),
+        database=os.getenv("ANALYTICS_SQLSERVER_DATABASE", "AIDataset"),
+    )
     return Settings(
         app_name=os.getenv("APP_NAME", "QueryLens LIDA Service"),
         storage_dir=storage_dir,
@@ -75,10 +91,33 @@ def get_settings() -> Settings:
         context_history_pairs=int(os.getenv("CONTEXT_HISTORY_PAIRS", "3")),
         context_resolver_model=os.getenv("CONTEXT_RESOLVER_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         context_resolver_temperature=float(os.getenv("CONTEXT_RESOLVER_TEMPERATURE", "0")),
-        source_sqlserver_url=os.getenv("SOURCE_SQLSERVER_URL") or None,
-        analytics_sqlserver_url=os.getenv("ANALYTICS_SQLSERVER_URL") or None,
+        source_sqlserver_url=source_sqlserver_url,
+        analytics_sqlserver_url=analytics_sqlserver_url,
         analytics_sqlserver_schema=os.getenv("ANALYTICS_SQLSERVER_SCHEMA", "dbo"),
         database_history_months=max(1, int(os.getenv("DATABASE_HISTORY_MONTHS", "24"))),
         database_refresh_hour=int(os.getenv("DATABASE_REFRESH_HOUR", "0")),
         database_refresh_minute=int(os.getenv("DATABASE_REFRESH_MINUTE", "0")),
     )
+
+
+def _build_sqlserver_url(
+    username: str | None,
+    password: str | None,
+    host: str,
+    port: str,
+    database: str,
+) -> str | None:
+    if not username or password is None:
+        return None
+    return URL.create(
+        "mssql+pyodbc",
+        username=username,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database,
+        query={
+            "driver": os.getenv("SQLSERVER_ODBC_DRIVER", "ODBC Driver 18 for SQL Server"),
+            "TrustServerCertificate": "yes",
+        },
+    ).render_as_string(hide_password=False)

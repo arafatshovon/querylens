@@ -81,6 +81,8 @@ class JobRunner:
             )
         elif job["job_type"] == "database_refresh":
             self.refresh_database_tables(job_id)
+        elif job["job_type"] == "database_initialize":
+            self.initialize_database_tables(job_id)
         else:
             self._fail(job_id, "Job failed.", ValueError(f"Unknown job type: {job['job_type']}"))
 
@@ -91,6 +93,14 @@ class JobRunner:
             self._succeed(job_id, result)
         except Exception as exc:
             self._fail(job_id, "Database report refresh failed.", exc)
+
+    def initialize_database_tables(self, job_id: str) -> None:
+        self._start(job_id)
+        try:
+            result = self.database_ingestion.initialize_missing_tables(job_id)
+            self._succeed(job_id, result)
+        except Exception as exc:
+            self._fail(job_id, "Database report initialization failed.", exc)
 
     def profile_dataset(self, job_id: str) -> None:
         job = self.repo.get_job(job_id)

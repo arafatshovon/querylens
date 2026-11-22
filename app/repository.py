@@ -239,6 +239,20 @@ class Repository:
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         return self._fetch_one(select(datasets).where(datasets.c.id == dataset_id))
 
+    def has_active_job(self, job_type: str, owner_id: str, workspace_id: str) -> bool:
+        statement = (
+            select(jobs.c.id)
+            .where(
+                jobs.c.job_type == job_type,
+                jobs.c.owner_id == owner_id,
+                jobs.c.workspace_id == workspace_id,
+                jobs.c.status.in_(["queued", "running"]),
+            )
+            .limit(1)
+        )
+        with self.engine.begin() as conn:
+            return conn.execute(statement).first() is not None
+
     def list_database_datasets(self) -> list[dict[str, Any]]:
         return self._fetch_all(
             select(datasets)

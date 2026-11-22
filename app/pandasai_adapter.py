@@ -129,7 +129,9 @@ class PandasAIAdapter:
             },
             "table": report.table_name,
         }
-        path = f"querylens/{report.key}"
+        # PandasAI semantic-layer paths allow lowercase names with hyphens;
+        # report keys intentionally retain underscores for API/table IDs.
+        path = f"querylens/{report.key.replace('_', '-')}"
         from pandasai.exceptions import DatasetNotFound
 
         try:

@@ -113,27 +113,44 @@ PostgreSQL, Redis, and shared upload/artifact storage.
 
 ## Database Reports
 
-Configure the two SQL Server connections in `.env` before starting the stack:
+Configure the source and target SQL Server credentials in `.env` before starting
+the stack. The application uses the `DB2_*` variables for BoomHP and the
+generic SQL login variables for AIDataset:
 
 ```dotenv
-SOURCE_SQLSERVER_URL=mssql+pyodbc://USER:PASSWORD@192.168.100.56:1433/BoomHP?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
-ANALYTICS_SQLSERVER_URL=mssql+pyodbc://USER:PASSWORD@192.168.100.129:1433/ANALYTICS_DB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+DB2_USERNAME=source_login
+DB2_PASSWORD=source_password
+DB2_HOST=192.168.100.56
+DB2_PORT=1433
+DB2_DATABASE=BoomHP
+USERNAME=target_login
+PASSWORD=target_password
+PORT=1433
+ANALYTICS_SQLSERVER_HOST=192.168.100.129
+ANALYTICS_SQLSERVER_DATABASE=AIDataset
 ANALYTICS_SQLSERVER_SCHEMA=dbo
+SQLSERVER_ODBC_DRIVER=ODBC Driver 18 for SQL Server
 DATABASE_HISTORY_MONTHS=24
 DATABASE_REFRESH_HOUR=0
 DATABASE_REFRESH_MINUTE=0
 ```
 
-URL-encode reserved characters in usernames and passwords. Give the source login
-permission to execute the four installed report procedures, and the analytics
-login permission to create/replace the report tables and read them. The source
+You can instead provide `SOURCE_SQLSERVER_URL` or `ANALYTICS_SQLSERVER_URL` to
+override the component-based connection settings. Component-based credentials
+are encoded while the URLs are built; credentials embedded in URL overrides
+must be URL-encoded. Give the source login permission to execute the four
+installed report procedures, and the target login
+permission to create/replace the report tables and read them. The source
 procedures also reference linked server `192.168.100.171`, so that connection
 must be available from the source SQL Server.
 
 The four target tables are `querylens_current_stock`,
 `querylens_customer_list`, `querylens_order_vs_ims`, and
 `querylens_target_vs_ach`. The Gradio **Refresh database reports now** button
-queues an immediate refresh; Celery Beat refreshes them nightly. Current stock
-is retained as dated snapshots for two years. The order report covers the
-configured history window, and target versus achievement is loaded by month.
-Uploaded Excel and CSV datasets continue to use the existing path.
+queues an immediate refresh; Celery Beat refreshes them nightly. On API startup,
+QueryLens also checks the target schema: existing report tables are registered
+without changing their data, and only missing tables are populated from
+BoomHP. The API remains available while this runs. Current stock is retained as
+dated snapshots for two years. The order report covers the configured history
+window, and target versus achievement is loaded by month. Uploaded Excel and
+CSV datasets continue to use the existing path.
