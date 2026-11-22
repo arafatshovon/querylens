@@ -21,6 +21,7 @@ from .schemas import (
     ChatSessionDetail,
     ChatSessionSummary,
     DatasetResponse,
+    DatabaseTableResponse,
     JobResponse,
     UploadResponse,
     VisualizationRequest,
@@ -78,6 +79,51 @@ def create_app(
     @app.get("/debug/pandasai-preflight")
     def pandasai_preflight(live: bool = Query(default=False)) -> dict:
         return pandasai.preflight(live=live)
+
+    @app.get("/database/tables", response_model=list[DatabaseTableResponse])
+    def list_database_tables() -> list[DatabaseTableResponse]:
+        return [DatabaseTableResponse(**row) for row in runner.database_ingestion.list_tables()]
+
+    @app.post("/database/refresh", response_model=JobResponse, status_code=202)
+    def refresh_database(
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
+    ) -> JobResponse:
+        job_id = runner.enqueue("database_refresh", owner_id, workspace_id, None)
+        return job_response(require_job(job_id, owner_id, workspace_id))
+
+    @app.post("/database/tables/{table_key}/select", response_model=ChatSessionDetail, status_code=201)
+    def select_database_table(
+        table_key: str,
+        owner_id: Annotated[str, Header()] = "local-user",
+        workspace_id: Annotated[str, Header()] = "local-workspace",
+    ) -> ChatSessionDetail:
+        try:
+            dataset = runner.database_ingestion.prepare_selected_dataset(table_key)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Could not select database table: {exc}") from exc
+        if dataset["owner_id"] != owner_id or dataset["workspace_id"] != workspace_id:
+            raise HTTPException(status_code=404, detail="Database table not found.")
+        chat_session_id = uuid4().hex
+        repo.create_chat_session(
+            {
+                "id": chat_session_id,
+                "owner_id": owner_id,
+                "workspace_id": workspace_id,
+                "dataset_id": dataset["id"],
+                "title": dataset["filename"],
+            }
+        )
+        session = require_chat_session(chat_session_id, owner_id, workspace_id)
+        return ChatSessionDetail(
+            **chat_session_response(session).model_dump(),
+            dataset=dataset_response(dataset),
+            messages=[],
+        )
 
     @app.post("/datasets/upload", response_model=UploadResponse, status_code=202)
     async def upload_dataset(
@@ -252,6 +298,8 @@ def dataset_response(dataset: dict) -> DatasetResponse:
         sample_rows=from_json(dataset["sample_rows_json"], []),
         available_sheets=from_json(dataset["available_sheets_json"], []),
         selected_sheet=dataset["selected_sheet"],
+        source_type=dataset.get("source_type", "file"),
+        source_table=dataset.get("source_table"),
         error=dataset["error"],
         created_at=dataset["created_at"],
         updated_at=dataset["updated_at"],

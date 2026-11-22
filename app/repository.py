@@ -52,6 +52,8 @@ datasets = Table(
     Column("sample_rows_json", Text, nullable=False, default="[]"),
     Column("available_sheets_json", Text, nullable=False, default="[]"),
     Column("selected_sheet", String, nullable=True),
+    Column("source_type", String, nullable=False, default="file"),
+    Column("source_table", String, nullable=True),
     Column("error", Text, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
@@ -162,6 +164,7 @@ class Repository:
             "lease_expires_at": "TIMESTAMP NULL",
         }
         outbox_columns = {column["name"] for column in inspector.get_columns("dispatch_outbox")}
+        dataset_columns = {column["name"] for column in inspector.get_columns("datasets")}
         timestamp_type = "TIMESTAMP WITH TIME ZONE" if self.engine.dialect.name == "postgresql" else "TIMESTAMP"
         outbox_additions = {
             "next_delivery_at": f"{timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP",
@@ -171,6 +174,10 @@ class Repository:
             "locked_until": f"{timestamp_type} NULL",
             "published_at": f"{timestamp_type} NULL",
             "attempts": "INTEGER NOT NULL DEFAULT 0",
+        }
+        dataset_additions = {
+            "source_type": "VARCHAR(32) NOT NULL DEFAULT 'file'",
+            "source_table": "VARCHAR(128)",
         }
         with self.engine.begin() as conn:
             if "request_json" not in job_columns:
@@ -189,6 +196,9 @@ class Repository:
             for name, sql_type in outbox_additions.items():
                 if name not in outbox_columns:
                     conn.exec_driver_sql(f"ALTER TABLE dispatch_outbox ADD COLUMN {name} {sql_type}")
+            for name, sql_type in dataset_additions.items():
+                if name not in dataset_columns:
+                    conn.exec_driver_sql(f"ALTER TABLE datasets ADD COLUMN {name} {sql_type}")
 
     def healthcheck(self) -> dict[str, Any]:
         try:
@@ -218,6 +228,8 @@ class Repository:
             "row_count": None,
             "column_count": None,
             "selected_sheet": None,
+            "source_type": "file",
+            "source_table": None,
             "chat_session_id": None,
             "error": None,
             **row,
@@ -226,6 +238,44 @@ class Repository:
 
     def get_dataset(self, dataset_id: str) -> dict[str, Any] | None:
         return self._fetch_one(select(datasets).where(datasets.c.id == dataset_id))
+
+    def list_database_datasets(self) -> list[dict[str, Any]]:
+        return self._fetch_all(
+            select(datasets)
+            .where(datasets.c.source_type == "sqlserver")
+            .order_by(datasets.c.filename)
+        )
+
+    def upsert_database_dataset(self, row: dict[str, Any]) -> None:
+        now = utcnow()
+        payload = {
+            "source_type": "sqlserver",
+            "owner_id": "local-user",
+            "workspace_id": "local-workspace",
+            "summary_status": None,
+            "summary_json": None,
+            "prepared_path": None,
+            "lida_path": None,
+            "row_count": None,
+            "column_count": None,
+            "columns_json": "[]",
+            "sample_rows_json": "[]",
+            "available_sheets_json": "[]",
+            "selected_sheet": None,
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+            **row,
+        }
+        with self.engine.begin() as conn:
+            exists = conn.execute(select(datasets.c.id).where(datasets.c.id == payload["id"])).first()
+            if exists:
+                values = {key: value for key, value in payload.items() if key not in {"id", "created_at"}}
+                if payload.get("status") != "ready":
+                    values.pop("updated_at", None)
+                conn.execute(update(datasets).where(datasets.c.id == payload["id"]).values(**values))
+            else:
+                conn.execute(insert(datasets).values(**payload))
 
     def update_dataset(self, dataset_id: str, **fields: Any) -> None:
         self._update(datasets, dataset_id, fields)

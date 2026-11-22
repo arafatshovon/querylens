@@ -38,6 +38,12 @@ class Settings:
     context_history_pairs: int = 3
     context_resolver_model: str | None = None
     context_resolver_temperature: float = 0.0
+    source_sqlserver_url: str | None = None
+    analytics_sqlserver_url: str | None = None
+    analytics_sqlserver_schema: str = "dbo"
+    database_history_months: int = 24
+    database_refresh_hour: int = 0
+    database_refresh_minute: int = 0
 
 
 @lru_cache
@@ -69,4 +75,10 @@ def get_settings() -> Settings:
         context_history_pairs=int(os.getenv("CONTEXT_HISTORY_PAIRS", "3")),
         context_resolver_model=os.getenv("CONTEXT_RESOLVER_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
         context_resolver_temperature=float(os.getenv("CONTEXT_RESOLVER_TEMPERATURE", "0")),
+        source_sqlserver_url=os.getenv("SOURCE_SQLSERVER_URL") or None,
+        analytics_sqlserver_url=os.getenv("ANALYTICS_SQLSERVER_URL") or None,
+        analytics_sqlserver_schema=os.getenv("ANALYTICS_SQLSERVER_SCHEMA", "dbo"),
+        database_history_months=max(1, int(os.getenv("DATABASE_HISTORY_MONTHS", "24"))),
+        database_refresh_hour=int(os.getenv("DATABASE_REFRESH_HOUR", "0")),
+        database_refresh_minute=int(os.getenv("DATABASE_REFRESH_MINUTE", "0")),
     )

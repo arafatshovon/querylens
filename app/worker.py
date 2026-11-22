@@ -51,3 +51,17 @@ def execute_job(job_id: str) -> bool:
         return True
     finally:
         repo.engine.dispose()
+
+
+@celery_app.task(name="querylens.enqueue_database_refresh")
+def enqueue_database_refresh() -> str:
+    runner, repo = create_job_runtime()
+    try:
+        return runner.enqueue(
+            "database_refresh",
+            owner_id="local-user",
+            workspace_id="local-workspace",
+            dataset_id=None,
+        )
+    finally:
+        repo.engine.dispose()

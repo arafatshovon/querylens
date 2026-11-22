@@ -1,0 +1,304 @@
+from __future__ import annotations
+
+import logging
+import re
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+import pandas as pd
+from sqlalchemy import create_engine, inspect, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.dialects.mssql import NVARCHAR
+
+from .config import Settings
+from .data_processing import prepare_dataframe_preview
+from .repository import Repository, to_json
+
+
+logger = logging.getLogger(__name__)
+IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class ReportTable:
+    key: str
+    title: str
+    procedure: str
+    table_name: str
+    description: str
+
+
+REPORT_TABLES = (
+    ReportTable("current_stock", "Current Stock", "usp_RptCurrentStock", "querylens_current_stock", "Current inventory, stock value, and sales velocity."),
+    ReportTable("customer_list", "Customer List", "usp_LoadCustomerExport", "querylens_customer_list", "Customer and outlet export."),
+    ReportTable("order_vs_ims", "Online Order vs IMS", "usp_RptOLOrderVsIMS", "querylens_order_vs_ims", "Online order and delivered sales comparison."),
+    ReportTable("target_vs_ach", "Target vs Achievement", "usp_RptTargetVsAch", "querylens_target_vs_ach", "Monthly sales targets and achievements."),
+)
+REPORT_BY_KEY = {report.key: report for report in REPORT_TABLES}
+
+
+class DatabaseIngestion:
+    def __init__(self, settings: Settings, repo: Repository):
+        self.settings = settings
+        self.repo = repo
+
+    def list_tables(self) -> list[dict[str, Any]]:
+        known = {row.get("source_table"): row for row in self.repo.list_database_datasets()}
+        rows = []
+        for report in REPORT_TABLES:
+            dataset = known.get(report.key)
+            rows.append({
+                "table_key": report.key,
+                "title": report.title,
+                "table_name": self._qualified_target_name(report),
+                "status": dataset.get("status", "not_loaded") if dataset else "not_loaded",
+                "row_count": dataset.get("row_count") if dataset else None,
+                "column_count": dataset.get("column_count") if dataset else None,
+                "last_refreshed": dataset.get("updated_at") if dataset else None,
+                "sample_rows": self._json_value(dataset, "sample_rows_json", []),
+                "columns": self._json_value(dataset, "columns_json", []),
+                "error": dataset.get("error") if dataset else None,
+            })
+        return rows
+
+    def refresh_all(self, job_id: str) -> dict[str, Any]:
+        self._require_connections()
+        results: list[dict[str, Any]] = []
+        errors: list[str] = []
+        for report in REPORT_TABLES:
+            self.repo.update_job(job_id, progress=min(15 + len(results) * 20, 85))
+            existing = self.repo.get_dataset(self._dataset_id(report.key))
+            try:
+                frame = self._extract_report(report)
+                if frame.empty and len(frame.columns) == 0:
+                    raise RuntimeError(f"{report.procedure} returned no tabular result set.")
+                if report.key == "current_stock":
+                    frame.insert(0, "snapshot_date", date.today())
+                    self._append_stock_snapshot(frame, report)
+                else:
+                    self._replace_target_table(frame, report)
+                prepared = prepare_dataframe_preview(frame, self._dataset_id(report.key), self.settings)
+                self.repo.upsert_database_dataset(self._dataset_row(report, frame, prepared, status="ready", error=None))
+                results.append({"table_key": report.key, "row_count": int(len(frame)), "status": "ready"})
+            except Exception as exc:
+                logger.exception("Database report refresh failed. table=%s", report.key)
+                prior_ready = existing and existing.get("status") == "ready"
+                row = {
+                    "id": self._dataset_id(report.key),
+                    "filename": report.title,
+                    "original_path": (existing or {}).get("original_path") or "",
+                    "prepared_path": (existing or {}).get("prepared_path"),
+                    "lida_path": (existing or {}).get("lida_path"),
+                    "status": "ready" if prior_ready else "failed",
+                    "source_table": report.key,
+                    "row_count": (existing or {}).get("row_count"),
+                    "column_count": (existing or {}).get("column_count"),
+                    "columns_json": (existing or {}).get("columns_json", "[]"),
+                    "sample_rows_json": (existing or {}).get("sample_rows_json", "[]"),
+                    "error": f"Refresh failed: {exc.__class__.__name__}: {exc}",
+                }
+                self.repo.upsert_database_dataset(row)
+                errors.append(f"{report.key}: {exc.__class__.__name__}: {exc}")
+                results.append({"table_key": report.key, "status": "failed", "error": str(exc)})
+        result = {"tables": results, "history_months": self.settings.database_history_months}
+        if errors:
+            raise RuntimeError("One or more report refreshes failed: " + "; ".join(errors))
+        return result
+
+    def prepare_selected_dataset(self, table_key: str) -> dict[str, Any]:
+        report = REPORT_BY_KEY.get(table_key)
+        if not report:
+            raise KeyError("Unknown database report table.")
+        dataset = self.repo.get_dataset(self._dataset_id(table_key))
+        if not dataset or dataset.get("status") != "ready":
+            raise ValueError("This report table is not ready yet. Refresh the database reports first.")
+        if not dataset.get("lida_path") or not Path(dataset["lida_path"]).exists():
+            if not self.settings.analytics_sqlserver_url:
+                raise RuntimeError("ANALYTICS_SQLSERVER_URL is not configured.")
+            frame = self._read_target_preview(report, self.settings.max_lida_rows)
+            prepared = prepare_dataframe_preview(frame, dataset["id"], self.settings)
+            self.repo.update_dataset(dataset["id"],
+                prepared_path=prepared["prepared_path"], lida_path=prepared["lida_path"],
+                sample_rows_json=to_json(prepared["sample_rows"]),
+            )
+            dataset = self.repo.get_dataset(dataset["id"])
+        return dataset
+
+    def _extract_report(self, report: ReportTable) -> pd.DataFrame:
+        if report.key == "current_stock":
+            frame = self._execute_procedure(report, ["", "", "", ""])
+            return frame
+        if report.key == "customer_list":
+            return self._execute_procedure(report, ["", "", "", 0, 0])
+        if report.key == "target_vs_ach":
+            frames = []
+            for period in self._periods(self.settings.database_history_months):
+                frames.append(self._execute_procedure(report, ["", "", "", "", period, 0, 0]))
+            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+        start = self._month_start_months_ago(self.settings.database_history_months)
+        end = date.today()
+        return self._execute_procedure(report, ["", "", "", "", "", "", "", "", start.isoformat(), end.isoformat(), 0, 0, "", 0])
+
+    def _execute_procedure(self, report: ReportTable, params: list[Any]) -> pd.DataFrame:
+        engine = create_engine(self.settings.source_sqlserver_url, pool_pre_ping=True)
+        raw = engine.raw_connection()
+        cursor = raw.cursor()
+        try:
+            placeholders = ", ".join("?" for _ in params)
+            cursor.execute(f"EXEC dbo.{report.procedure} {placeholders}", *params)
+            # The supplied procedures return their actual report first, then a
+            # second result set containing column-width hints for spreadsheet exports.
+            while True:
+                if cursor.description:
+                    columns = [item[0] for item in cursor.description]
+                    rows = cursor.fetchall()
+                    return pd.DataFrame.from_records(rows, columns=columns)
+                if not cursor.nextset():
+                    break
+            raise RuntimeError(f"{report.procedure} returned no tabular result set.")
+        finally:
+            cursor.close()
+            raw.close()
+            engine.dispose()
+
+    def _replace_target_table(self, frame: pd.DataFrame, report: ReportTable) -> None:
+        self._validate_schema()
+        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True, fast_executemany=True)
+        stage = f"ql_stage_{report.key}_{uuid4().hex[:8]}"
+        try:
+            self._ensure_target_schema(engine)
+            with engine.begin() as conn:
+                frame.to_sql(stage, conn, schema=self.settings.analytics_sqlserver_schema,
+                             if_exists="fail", index=False, chunksize=1000, method=None,
+                             dtype=self._sql_dtypes(frame))
+                preparer = engine.dialect.identifier_preparer
+                schema = preparer.quote_identifier(self.settings.analytics_sqlserver_schema)
+                target = preparer.quote_identifier(report.table_name)
+                staging = preparer.quote_identifier(stage)
+                conn.exec_driver_sql(f"DROP TABLE IF EXISTS {schema}.{target}")
+                conn.exec_driver_sql(f"EXEC sys.sp_rename N'{self.settings.analytics_sqlserver_schema}.{stage}', N'{report.table_name}'")
+        finally:
+            engine.dispose()
+
+    def _append_stock_snapshot(self, frame: pd.DataFrame, report: ReportTable) -> None:
+        self._validate_schema()
+        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True, fast_executemany=True)
+        stage = f"ql_stage_stock_{uuid4().hex[:8]}"
+        try:
+            self._ensure_target_schema(engine)
+            with engine.begin() as conn:
+                frame.to_sql(stage, conn, schema=self.settings.analytics_sqlserver_schema,
+                             if_exists="fail", index=False, chunksize=1000, method=None,
+                             dtype=self._sql_dtypes(frame))
+                preparer = engine.dialect.identifier_preparer
+                schema = preparer.quote_identifier(self.settings.analytics_sqlserver_schema)
+                target = preparer.quote_identifier(report.table_name)
+                staging = preparer.quote_identifier(stage)
+                qualified_target = f"{schema}.{target}"
+                qualified_stage = f"{schema}.{staging}"
+                if not inspect(conn).has_table(report.table_name, schema=self.settings.analytics_sqlserver_schema):
+                    conn.exec_driver_sql(f"EXEC sys.sp_rename N'{self.settings.analytics_sqlserver_schema}.{stage}', N'{report.table_name}'")
+                else:
+                    columns = [str(column) for column in frame.columns]
+                    quoted_columns = ", ".join(preparer.quote_identifier(column) for column in columns)
+                    conn.execute(text(f"DELETE FROM {qualified_target} WHERE snapshot_date = :snapshot_date"),
+                                 {"snapshot_date": frame["snapshot_date"].iloc[0] if not frame.empty else date.today()})
+                    if not frame.empty:
+                        conn.exec_driver_sql(
+                            f"INSERT INTO {qualified_target} ({quoted_columns}) SELECT {quoted_columns} FROM {qualified_stage}"
+                        )
+                    conn.exec_driver_sql(f"DROP TABLE {qualified_stage}")
+                    conn.execute(text(f"DELETE FROM {qualified_target} WHERE snapshot_date < DATEADD(day, -730, CAST(GETDATE() AS date))"))
+        finally:
+            engine.dispose()
+
+    def _read_target_preview(self, report: ReportTable, limit: int) -> pd.DataFrame:
+        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True)
+        try:
+            self._validate_schema()
+            preparer = engine.dialect.identifier_preparer
+            table = f"{preparer.quote_identifier(self.settings.analytics_sqlserver_schema)}.{preparer.quote_identifier(report.table_name)}"
+            return pd.read_sql_query(text(f"SELECT TOP ({int(limit)}) * FROM {table}"), engine)
+        finally:
+            engine.dispose()
+
+    def _ensure_target_schema(self, engine: Engine) -> None:
+        schema = self.settings.analytics_sqlserver_schema
+        with engine.begin() as conn:
+            conn.exec_driver_sql(
+                f"IF SCHEMA_ID(N'{schema}') IS NULL EXEC(N'CREATE SCHEMA [{schema}]')"
+            )
+
+    def _validate_schema(self) -> None:
+        if not IDENTIFIER_RE.match(self.settings.analytics_sqlserver_schema):
+            raise ValueError("ANALYTICS_SQLSERVER_SCHEMA must be a plain SQL identifier.")
+
+    @staticmethod
+    def _sql_dtypes(frame: pd.DataFrame) -> dict[str, Any]:
+        # Preserve Bangla and other Unicode values in the customer export.
+        return {
+            str(column): NVARCHAR(None)
+            for column in frame.select_dtypes(include=["object", "string"]).columns
+        }
+
+    def _require_connections(self) -> None:
+        if not self.settings.source_sqlserver_url:
+            raise RuntimeError("SOURCE_SQLSERVER_URL is not configured.")
+        if not self.settings.analytics_sqlserver_url:
+            raise RuntimeError("ANALYTICS_SQLSERVER_URL is not configured.")
+
+    def _qualified_target_name(self, report: ReportTable) -> str:
+        return f"{self.settings.analytics_sqlserver_schema}.{report.table_name}"
+
+    def _dataset_id(self, table_key: str) -> str:
+        return uuid5(NAMESPACE_URL, f"querylens:database-table:{table_key}").hex
+
+    def _dataset_row(self, report: ReportTable, frame: pd.DataFrame, prepared: dict[str, Any], status: str, error: str | None) -> dict[str, Any]:
+        return {
+            "id": self._dataset_id(report.key),
+            "filename": report.title,
+            "original_path": prepared["lida_path"],
+            "prepared_path": prepared["prepared_path"],
+            "lida_path": prepared["lida_path"],
+            "status": status,
+            "source_table": report.key,
+            "row_count": int(len(frame)),
+            "column_count": int(len(frame.columns)),
+            "columns_json": to_json(prepared["columns"]),
+            "sample_rows_json": to_json(prepared["sample_rows"]),
+            "available_sheets_json": "[]",
+            "summary_status": None,
+            "summary_json": None,
+            "error": error,
+        }
+
+    def _periods(self, months: int) -> list[str]:
+        today = date.today()
+        year, month = today.year, today.month
+        periods = []
+        for _ in range(months):
+            periods.append(f"{year:04d}{month:02d}")
+            month -= 1
+            if month == 0:
+                month, year = 12, year - 1
+        return list(reversed(periods))
+
+    @staticmethod
+    def _month_start_months_ago(months: int) -> date:
+        today = date.today()
+        absolute_month = today.year * 12 + today.month - 1 - months
+        year, month0 = divmod(absolute_month, 12)
+        return date(year, month0 + 1, 1)
+
+    @staticmethod
+    def _json_value(dataset: dict[str, Any] | None, key: str, default: Any) -> Any:
+        if not dataset:
+            return default
+        import json
+        try:
+            return json.loads(dataset.get(key) or "null") or default
+        except (TypeError, ValueError):
+            return default

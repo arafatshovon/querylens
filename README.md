@@ -4,6 +4,11 @@ QueryLens lets users ask questions about uploaded CSV and Excel files. PandasAI
 produces the answer; dataframe answers include concise key points. LIDA creates
 a chart when the prompt requests visualization.
 
+The Gradio panel also lists four shared report tables refreshed from the BoomHP
+SQL Server. Selecting a report creates a chat session for that report. PandasAI
+queries its table on the analytics SQL Server, and LIDA receives a bounded CSV
+sample for chart generation.
+
 ## Run With Docker
 
 Set `OPENAI_API_KEY` in `.env`, then run:
@@ -19,6 +24,9 @@ docker compose up --build -d
 - The dispatcher publishes committed PostgreSQL outbox jobs to Redis.
 - Celery workers execute file preparation, PandasAI, and optional LIDA tasks.
 - API and workers share `./storage` for uploaded files and generated artifacts.
+- The nightly database refresh runs through Celery Beat in Asia/Dhaka time. It
+  reads procedures from `192.168.100.56` and writes report tables to the
+  configured analytics SQL Server.
 
 Check service state and logs with:
 
@@ -102,3 +110,30 @@ celery -A app.task_queue:celery_app worker --pool=prefork --concurrency=2 --queu
 
 Docker Compose is the recommended development path because it supplies
 PostgreSQL, Redis, and shared upload/artifact storage.
+
+## Database Reports
+
+Configure the two SQL Server connections in `.env` before starting the stack:
+
+```dotenv
+SOURCE_SQLSERVER_URL=mssql+pyodbc://USER:PASSWORD@192.168.100.56:1433/BoomHP?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+ANALYTICS_SQLSERVER_URL=mssql+pyodbc://USER:PASSWORD@192.168.100.129:1433/ANALYTICS_DB?driver=ODBC+Driver+18+for+SQL+Server&TrustServerCertificate=yes
+ANALYTICS_SQLSERVER_SCHEMA=dbo
+DATABASE_HISTORY_MONTHS=24
+DATABASE_REFRESH_HOUR=0
+DATABASE_REFRESH_MINUTE=0
+```
+
+URL-encode reserved characters in usernames and passwords. Give the source login
+permission to execute the four installed report procedures, and the analytics
+login permission to create/replace the report tables and read them. The source
+procedures also reference linked server `192.168.100.171`, so that connection
+must be available from the source SQL Server.
+
+The four target tables are `querylens_current_stock`,
+`querylens_customer_list`, `querylens_order_vs_ims`, and
+`querylens_target_vs_ach`. The Gradio **Refresh database reports now** button
+queues an immediate refresh; Celery Beat refreshes them nightly. Current stock
+is retained as dated snapshots for two years. The order report covers the
+configured history window, and target versus achievement is loaded by month.
+Uploaded Excel and CSV datasets continue to use the existing path.

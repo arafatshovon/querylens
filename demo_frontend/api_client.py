@@ -33,6 +33,33 @@ class QueryLensApiClient:
             )
         return self._json(response)
 
+    def get_database_tables(self) -> list[dict[str, Any]]:
+        response = requests.get(
+            f"{self.base_url}/database/tables",
+            headers=self.headers,
+            timeout=self.timeout,
+        )
+        payload = self._json(response)
+        if not isinstance(payload, list):
+            raise QueryLensApiError("API returned an invalid database table list.")
+        return payload
+
+    def refresh_database(self) -> dict[str, Any]:
+        response = requests.post(
+            f"{self.base_url}/database/refresh",
+            headers=self.headers,
+            timeout=self.timeout,
+        )
+        return self._json(response)
+
+    def select_database_table(self, table_key: str) -> dict[str, Any]:
+        response = requests.post(
+            f"{self.base_url}/database/tables/{table_key}/select",
+            headers=self.headers,
+            timeout=self.timeout,
+        )
+        return self._json(response)
+
     def create_chat_session(self, dataset_id: str, title: str = "Test") -> dict[str, Any]:
         response = requests.post(
             f"{self.base_url}/chat-sessions",

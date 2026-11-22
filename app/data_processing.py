@@ -46,6 +46,25 @@ def prepare_dataset(file_path: Path, dataset_id: str, settings: Settings, sheet_
     }
 
 
+def prepare_dataframe_preview(df: pd.DataFrame, dataset_id: str, settings: Settings) -> dict[str, Any]:
+    """Persist only the bounded data sample required by LIDA for SQL datasets."""
+    dataset_dir = settings.storage_dir / "datasets" / dataset_id / "prepared"
+    dataset_dir.mkdir(parents=True, exist_ok=True)
+    lida_path = dataset_dir / "lida_input.csv"
+    bounded = df.head(settings.max_lida_rows)
+    bounded.to_csv(lida_path, index=False)
+    return {
+        "prepared_path": str(lida_path),
+        "lida_path": str(lida_path),
+        "row_count": int(len(df)),
+        "column_count": int(len(df.columns)),
+        "columns": [str(column) for column in df.columns],
+        "sample_rows": clean_records(df.head(settings.sample_rows)),
+        "available_sheets": [],
+        "selected_sheet": None,
+    }
+
+
 def clean_records(df: pd.DataFrame) -> list[dict[str, Any]]:
     cleaned = df.where(pd.notnull(df), None)
     return [{str(key): normalize_value(value) for key, value in row.items()} for row in cleaned.to_dict(orient="records")]

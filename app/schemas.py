@@ -23,6 +23,21 @@ class DatasetResponse(BaseModel):
     created_at: datetime
     updated_at: datetime
     profile_job_id: str | None = None
+    source_type: str = "file"
+    source_table: str | None = None
+
+
+class DatabaseTableResponse(BaseModel):
+    table_key: str
+    title: str
+    table_name: str
+    status: str
+    row_count: int | None = None
+    column_count: int | None = None
+    last_refreshed: datetime | None = None
+    sample_rows: list[dict[str, Any]] = Field(default_factory=list)
+    columns: list[str] = Field(default_factory=list)
+    error: str | None = None
 
 
 class UploadResponse(BaseModel):

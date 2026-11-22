@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 from .config import Settings
 from .context_resolver import ContextResolver
 from .data_processing import prepare_dataset
+from .database_ingestion import DatabaseIngestion
 from .intent_router import IntentRouter
 from .lida_adapter import LidaAdapter
 from .pandasai_adapter import PandasAIAdapter
@@ -33,6 +34,7 @@ class JobRunner:
         self.pandasai = pandasai
         self.context_resolver = context_resolver or ContextResolver(settings)
         self.intent_router = IntentRouter()
+        self.database_ingestion = DatabaseIngestion(settings, repo)
 
     def enqueue(
         self,
@@ -77,8 +79,18 @@ class JobRunner:
             self.visualize_with_pipeline(
                 job_id, request.get("prompt", ""), request.get("library")
             )
+        elif job["job_type"] == "database_refresh":
+            self.refresh_database_tables(job_id)
         else:
             self._fail(job_id, "Job failed.", ValueError(f"Unknown job type: {job['job_type']}"))
+
+    def refresh_database_tables(self, job_id: str) -> None:
+        self._start(job_id)
+        try:
+            result = self.database_ingestion.refresh_all(job_id)
+            self._succeed(job_id, result)
+        except Exception as exc:
+            self._fail(job_id, "Database report refresh failed.", exc)
 
     def profile_dataset(self, job_id: str) -> None:
         job = self.repo.get_job(job_id)

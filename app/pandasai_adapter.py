@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ import pandas as pd
 from fastapi.encoders import jsonable_encoder
 
 from .config import Settings
+from .database_ingestion import REPORT_BY_KEY
 from .repository import Repository, to_json
 from .storage import LocalStorage
 
@@ -25,7 +27,7 @@ class PandasAIAdapter:
         self.repo = repo
 
     def answer(self, dataset: dict[str, Any], job_id: str, prompt: str) -> dict[str, Any]:
-        response, code = self._chat(dataset["prepared_path"], prompt)
+        response, code = self._chat(dataset, prompt)
         result = self._normalize_response(dataset, job_id, response, code, prompt)
         if result.get("answer_type") == "dataframe":
             preview = result["dataframe_preview"]
@@ -48,7 +50,7 @@ class PandasAIAdapter:
             "Do not add a chart title, figure title, subtitle, or axes title; leave the chart untitled. "
             f"Request: {prompt}"
         )
-        response, code = self._chat(dataset["prepared_path"], chart_prompt)
+        response, code = self._chat(dataset, chart_prompt)
         result = self._normalize_response(dataset, job_id, response, code, chart_prompt)
         return {
             "charts": result.get("charts", []),
@@ -58,7 +60,7 @@ class PandasAIAdapter:
             "fallback_answer": result,
         }
 
-    def _chat(self, data_path: str, prompt: str) -> tuple[Any, str | None]:
+    def _chat(self, dataset: dict[str, Any], prompt: str) -> tuple[Any, str | None]:
         if not self.settings.openai_api_key:
             raise RuntimeError("OPENAI_API_KEY is required for PandasAI generation.")
         import pandasai as pai
@@ -74,14 +76,17 @@ class PandasAIAdapter:
                 "save_logs": True,
             }
         )
-        df = pai.read_csv(data_path)
+        if dataset.get("source_type") == "sqlserver":
+            df = self._sqlserver_dataset(pai, dataset)
+        else:
+            df = pai.read_csv(dataset["prepared_path"])
         try:
             response = df.chat(prompt)
         except Exception as exc:
             logger.exception(
-                "PandasAI chat failed. model=%s data_path=%s",
+                "PandasAI chat failed. model=%s dataset_id=%s",
                 self.settings.pandasai_model,
-                data_path,
+                dataset.get("id"),
             )
             raise RuntimeError(
                 f"PandasAI chat failed using model '{self.settings.pandasai_model}'. "
@@ -96,6 +101,45 @@ class PandasAIAdapter:
                 f"Last code: {code or 'not generated'}"
             )
         return response, code
+
+    def _sqlserver_dataset(self, pai: Any, dataset: dict[str, Any]) -> Any:
+        table_key = dataset.get("source_table")
+        report = REPORT_BY_KEY.get(str(table_key))
+        if not report:
+            raise RuntimeError("Database dataset is missing a supported report table key.")
+        if not self.settings.analytics_sqlserver_url:
+            raise RuntimeError("ANALYTICS_SQLSERVER_URL is not configured.")
+
+        from sqlalchemy.engine import make_url
+
+        url = make_url(self.settings.analytics_sqlserver_url)
+        username = url.username or ""
+        password = url.password or ""
+        os.environ["QUERYLENS_ANALYTICS_DB_USERNAME"] = username
+        os.environ["QUERYLENS_ANALYTICS_DB_PASSWORD"] = password
+        source = {
+            "type": "sqlserver",
+            "connection": {
+                "host": url.host,
+                "port": url.port or 1433,
+                "database": url.database,
+                "user": "${QUERYLENS_ANALYTICS_DB_USERNAME}",
+                "password": "${QUERYLENS_ANALYTICS_DB_PASSWORD}",
+                "schema": self.settings.analytics_sqlserver_schema,
+            },
+            "table": report.table_name,
+        }
+        path = f"querylens/{report.key}"
+        from pandasai.exceptions import DatasetNotFound
+
+        try:
+            return pai.load(path)
+        except DatasetNotFound:
+            return pai.create(
+                path=path,
+                source=source,
+                description=report.description,
+            )
 
     def _summarize_dataframe(self, prompt: str, preview: dict[str, Any]) -> list[str]:
         if not self.settings.openai_api_key:

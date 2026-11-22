@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import os
+import time
 from pathlib import Path
 from typing import Any
 
@@ -95,12 +96,90 @@ def handle_upload(file_value: Any, api_base_url: str):
         )
 
 
+def _database_table_frame(tables: list[dict[str, Any]]) -> pd.DataFrame:
+    return pd.DataFrame([
+        {
+            "Report": row.get("title"),
+            "Target table": row.get("table_name"),
+            "Status": row.get("status"),
+            "Rows": row.get("row_count"),
+            "Last refreshed": row.get("last_refreshed"),
+            "Refresh note": row.get("error"),
+        }
+        for row in tables
+    ])
+
+
+def handle_database_connect(api_base_url: str):
+    try:
+        tables = _client(api_base_url).get_database_tables()
+        ready = sum(1 for row in tables if row.get("status") == "ready")
+        message = f"### Database reports\n{ready} of {len(tables)} report tables are ready. Click a row to select it."
+        return message, _database_table_frame(tables), tables
+    except Exception as exc:
+        return f"### Database connection unavailable\n{exc}", pd.DataFrame(), []
+
+
+def handle_database_refresh(api_base_url: str):
+    client = _client(api_base_url)
+    try:
+        tables = client.get_database_tables()
+        job = client.refresh_database()
+        yield f"### Refreshing database reports\nJob `{job['job_id']}` is running.", _database_table_frame(tables), tables
+        deadline = time.monotonic() + 900
+        while time.monotonic() < deadline:
+            job = client.get_job(job["job_id"])
+            if job.get("status") in {"succeeded", "failed", "cancelled"}:
+                tables = client.get_database_tables()
+                if job.get("status") == "succeeded":
+                    state = "Refresh completed. Click a report row to select it."
+                else:
+                    state = f"Refresh failed: {job.get('error') or 'See worker logs for details.'}"
+                yield f"### Database reports\n{state}", _database_table_frame(tables), tables
+                return
+            yield f"### Refreshing database reports\nJob `{job['job_id']}`: {job.get('status')} ({job.get('progress', 0)}%).", _database_table_frame(tables), tables
+            time.sleep(3)
+        tables = client.get_database_tables()
+        yield f"### Database refresh is still running\nThe job has not finished yet. Reconnect to see the latest report status.", _database_table_frame(tables), tables
+    except Exception as exc:
+        try:
+            tables = client.get_database_tables()
+        except Exception:
+            tables = []
+        yield f"### Database refresh unavailable\n{exc}", _database_table_frame(tables), tables
+
+
+def handle_database_table_select(
+    event: gr.SelectData,
+    table_catalog: list[dict[str, Any]],
+    api_base_url: str,
+):
+    selected = event.index[0] if isinstance(event.index, (tuple, list)) else event.index
+    if selected is None or selected < 0 or selected >= len(table_catalog):
+        return ("Select a report row first.", pd.DataFrame(), [], None, None, [], gr.update(interactive=False))
+    try:
+        session = _client(api_base_url).select_database_table(table_catalog[selected]["table_key"])
+        dataset = session.get("dataset") or {}
+        history = messages_to_chat_history(session.get("messages"), PUBLIC_API_BASE_URL)
+        return (
+            dataset_info_to_markdown(session),
+            dataset_preview_to_df(dataset),
+            _render_chat_history(history),
+            dataset.get("dataset_id"),
+            session.get("chat_session_id"),
+            history,
+            gr.update(interactive=True),
+        )
+    except Exception as exc:
+        return (f"### Could not select database table\n{exc}", pd.DataFrame(), [], None, None, [], gr.update(interactive=False))
+
+
 def handle_send(prompt: str, dataset_id: str | None, chat_session_id: str | None, history: ChatHistory, api_base_url: str):
     history = copy.deepcopy(history or [])
     client = _client(api_base_url)
     prompt = (prompt or "").strip()
     if not dataset_id or not chat_session_id:
-        history.append({"role": "assistant", "content": "Upload a dataset before asking a question."})
+        history.append({"role": "assistant", "content": "Upload a dataset or select a database report before asking a question."})
         yield "", _render_chat_history(history), history
         return
     if len(prompt) < 3:
@@ -134,20 +213,51 @@ def build_ui() -> gr.Blocks:
         with gr.Row():
             upload = gr.File(label="Upload CSV or Excel", file_types=[".csv", ".xlsx", ".xls"])
             with gr.Column():
-                gr.Button("Connect to Database", interactive=False)
-                gr.Markdown("Database connection coming soon.")
+                database_connect = gr.Button("Connect to Database")
+                database_refresh = gr.Button("Refresh database reports now")
 
-        dataset_info = gr.Markdown("Upload a CSV or Excel file to start.")
+        database_status = gr.Markdown("Connect to see the available procedure reports.")
+        database_tables = gr.Dataframe(
+            label="Available database reports — click a row to select it",
+            interactive=False,
+            wrap=True,
+        )
+        database_catalog_state = gr.State([])
+
+        dataset_info = gr.Markdown("Upload a CSV or Excel file, or select a database report to start.")
         dataset_preview = gr.Dataframe(label="Dataset Preview", interactive=False, wrap=True)
 
         chatbot = gr.Chatbot(label="Chat", height=600, layout="bubble")
         with gr.Row():
-            prompt = gr.Textbox(label="Question", placeholder="Ask a question about the uploaded dataset", scale=5)
+            prompt = gr.Textbox(label="Question", placeholder="Ask a question about the selected dataset", scale=5)
             send = gr.Button("Send", interactive=False, scale=1)
 
         upload.change(
             handle_upload,
             inputs=[upload, api_base_url_state],
+            outputs=[
+                dataset_info,
+                dataset_preview,
+                chatbot,
+                dataset_id_state,
+                chat_session_id_state,
+                chat_history_state,
+                send,
+            ],
+        )
+        database_connect.click(
+            handle_database_connect,
+            inputs=[api_base_url_state],
+            outputs=[database_status, database_tables, database_catalog_state],
+        )
+        database_refresh.click(
+            handle_database_refresh,
+            inputs=[api_base_url_state],
+            outputs=[database_status, database_tables, database_catalog_state],
+        )
+        database_tables.select(
+            handle_database_table_select,
+            inputs=[database_catalog_state, api_base_url_state],
             outputs=[
                 dataset_info,
                 dataset_preview,

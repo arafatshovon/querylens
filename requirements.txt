@@ -16,4 +16,7 @@ tiktoken
 sqlalchemy
 psycopg[binary]
 pandasai-litellm
+pandasai>=3.0.0,<4
+pandasai-sql>=0.1.7
+pyodbc>=5.0
 celery[redis]>=5.4,<6

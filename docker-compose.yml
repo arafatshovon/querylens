@@ -16,6 +16,12 @@ x-app-environment: &app-environment
   CONTEXT_RESOLVER_TEMPERATURE: ${CONTEXT_RESOLVER_TEMPERATURE:-0}
   JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-900}
   DISPATCHER_POLL_SECONDS: ${DISPATCHER_POLL_SECONDS:-1}
+  SOURCE_SQLSERVER_URL: ${SOURCE_SQLSERVER_URL:-}
+  ANALYTICS_SQLSERVER_URL: ${ANALYTICS_SQLSERVER_URL:-}
+  ANALYTICS_SQLSERVER_SCHEMA: ${ANALYTICS_SQLSERVER_SCHEMA:-dbo}
+  DATABASE_HISTORY_MONTHS: ${DATABASE_HISTORY_MONTHS:-24}
+  DATABASE_REFRESH_HOUR: ${DATABASE_REFRESH_HOUR:-0}
+  DATABASE_REFRESH_MINUTE: ${DATABASE_REFRESH_MINUTE:-0}
 
 services:
   api:
@@ -50,6 +56,19 @@ services:
   dispatcher:
     build: .
     command: ["python", "-m", "app.dispatcher"]
+    environment: *app-environment
+    restart: unless-stopped
+    volumes:
+      - ./storage:/app/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  beat:
+    build: .
+    command: ["celery", "-A", "app.task_queue:celery_app", "beat", "--loglevel=INFO", "--pidfile="]
     environment: *app-environment
     restart: unless-stopped
     volumes:
