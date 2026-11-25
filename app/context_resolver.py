@@ -47,7 +47,6 @@ class ContextResolver:
                     {"role": "system", "content": CONTEXT_RESOLVER_SYSTEM_PROMPT},
                     {"role": "user", "content": self._user_message(prompt, history)},
                 ],
-                temperature=self.settings.context_resolver_temperature,
                 response_format={"type": "json_object"},
             )
             content = response.choices[0].message.content or ""

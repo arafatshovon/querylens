@@ -33,12 +33,13 @@ class ReportTable:
 
 
 REPORT_TABLES = (
-    ReportTable("current_stock", "Current Stock", "usp_RptCurrentStock", "querylens_current_stock", "Current inventory, stock value, and sales velocity."),
-    ReportTable("customer_list", "Customer List", "usp_LoadCustomerExport", "querylens_customer_list", "Customer and outlet export."),
-    ReportTable("order_vs_ims", "Online Order vs IMS", "usp_RptOLOrderVsIMS", "querylens_order_vs_ims", "Online order and delivered sales comparison."),
-    ReportTable("target_vs_ach", "Target vs Achievement", "usp_RptTargetVsAch", "querylens_target_vs_ach", "Monthly sales targets and achievements."),
+    ReportTable("current_stock", "Current Stock", "usp_RptCurrentStock", "tbl_current_stock", "Current inventory, stock value, and sales velocity."),
+    ReportTable("customer_list", "Customer List", "usp_LoadCustomerExport", "tbl_customer_list", "Customer and outlet export."),
+    ReportTable("order_vs_ims", "Online Order vs IMS", "usp_RptOLOrderVsIMS", "tbl_OLOrderVsIMS", "Online order and delivered sales comparison for the current month."),
+    ReportTable("target_vs_ach", "Target vs Achievement", "usp_RptTargetVsAch", "tbl_TargetVsAch", "Monthly sales targets and achievements."),
 )
 REPORT_BY_KEY = {report.key: report for report in REPORT_TABLES}
+LINKED_SERVER_REPORT_KEYS = {"order_vs_ims", "target_vs_ach"}
 
 
 class DatabaseIngestion:
@@ -73,6 +74,12 @@ class DatabaseIngestion:
             self.repo.update_job(job_id, progress=min(15 + len(results) * 20, 85))
             existing = self.repo.get_dataset(self._dataset_id(report.key))
             try:
+                if report.key in LINKED_SERVER_REPORT_KEYS:
+                    row_count = self._refresh_linked_server_report(report)
+                    self._register_existing_table(report, row_count=row_count)
+                    results.append({"table_key": report.key, "row_count": row_count, "status": "ready"})
+                    continue
+
                 frame = self._extract_report(report)
                 if frame.empty and len(frame.columns) == 0:
                     raise RuntimeError(f"{report.procedure} returned no tabular result set.")
@@ -158,6 +165,11 @@ class DatabaseIngestion:
         return result
 
     def _refresh_report(self, report: ReportTable) -> None:
+        if report.key in LINKED_SERVER_REPORT_KEYS:
+            row_count = self._refresh_linked_server_report(report)
+            self._register_existing_table(report, row_count=row_count)
+            return
+
         frame = self._extract_report(report)
         if frame.empty and len(frame.columns) == 0:
             raise RuntimeError(f"{report.procedure} returned no tabular result set.")
@@ -173,24 +185,104 @@ class DatabaseIngestion:
             self._dataset_row(report, frame, prepared, status="ready", error=None)
         )
 
-    def _register_existing_table(self, report: ReportTable) -> None:
+    def _register_existing_table(self, report: ReportTable, row_count: int | None = None) -> None:
         frame = self._read_target_preview(report, self.settings.max_lida_rows)
         self._validate_schema()
         engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True)
         try:
-            preparer = engine.dialect.identifier_preparer
-            table = (
-                f"{preparer.quote_identifier(self.settings.analytics_sqlserver_schema)}."
-                f"{preparer.quote_identifier(report.table_name)}"
-            )
-            with engine.connect() as conn:
-                row_count = int(conn.execute(text(f"SELECT COUNT_BIG(1) FROM {table}")).scalar_one())
+            if row_count is None:
+                schema_literal = self.settings.analytics_sqlserver_schema.replace("'", "''")
+                table_literal = report.table_name.replace("'", "''")
+                with engine.connect() as conn:
+                    row_count = int(conn.execute(text(
+                        "SELECT COALESCE(SUM(p.rows), 0) "
+                        "FROM sys.partitions AS p "
+                        "WHERE p.object_id = OBJECT_ID(:qualified_table) "
+                        "AND p.index_id IN (0, 1)"
+                    ), {"qualified_table": f"{schema_literal}.{table_literal}"}).scalar_one())
         finally:
             engine.dispose()
         prepared = prepare_dataframe_preview(frame, self._dataset_id(report.key), self.settings)
         row = self._dataset_row(report, frame, prepared, status="ready", error=None)
         row["row_count"] = row_count
         self.repo.upsert_database_dataset(row)
+
+    def _refresh_linked_server_report(self, report: ReportTable) -> int:
+        """Refresh linked-server reports inside AIDataset, without copying millions of rows through Python."""
+        if report.key not in LINKED_SERVER_REPORT_KEYS:
+            raise ValueError("This report is not configured for linked-server refresh.")
+        if not self.settings.analytics_sqlserver_url:
+            raise RuntimeError("ANALYTICS_SQLSERVER_URL is not configured.")
+        self._validate_schema()
+
+        engine = create_engine(self.settings.analytics_sqlserver_url, pool_pre_ping=True)
+        try:
+            with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+                preparer = engine.dialect.identifier_preparer
+                schema = preparer.quote_identifier(self.settings.analytics_sqlserver_schema)
+                target = f"{schema}.{preparer.quote_identifier(report.table_name)}"
+                if not inspect(conn).has_table(report.table_name, schema=self.settings.analytics_sqlserver_schema):
+                    raise RuntimeError(
+                        f"Target table {self._qualified_target_name(report)} is missing. "
+                        "Create it using the supplied AIDataset table definition first."
+                    )
+
+                if report.key == "order_vs_ims":
+                    sql = f"""
+SET NOCOUNT ON;
+DECLARE @MonthStart varchar(35) = CONVERT(varchar(10), DATEFROMPARTS(YEAR(GETDATE()), MONTH(GETDATE()), 1), 23);
+DECLARE @Today varchar(35) = CONVERT(varchar(10), GETDATE(), 23);
+TRUNCATE TABLE {target};
+DECLARE @InsertedRows bigint;
+DECLARE @HeaderRows bigint;
+INSERT INTO {target}
+EXEC (
+    'EXEC [BOOMHP].[dbo].[usp_RptOLOrderVsIMS]
+        @user_id = '''', @region = '''', @zone = '''',
+        @FDate = ?, @TDate = ?, @Export = 1;',
+    @MonthStart, @Today
+) AT [BOOM_LINK];
+SET @InsertedRows = @@ROWCOUNT;
+DELETE FROM {target}
+WHERE [Division] = 'Division' AND [Invoice No] = 'Invoice No';
+SET @HeaderRows = @@ROWCOUNT;
+SELECT CONVERT(bigint, @InsertedRows - @HeaderRows) AS row_count;
+"""
+                else:
+                    period = str(conn.exec_driver_sql(
+                        "SELECT CONVERT(char(6), GETDATE(), 112)"
+                    ).scalar_one()).strip()
+                    if not re.fullmatch(r"\d{6}", period):
+                        raise RuntimeError("Target SQL Server returned an invalid current month period.")
+                    remote_query = (
+                        "EXEC [BOOMHP].[dbo].[usp_RptTargetVsAch] "
+                        "@user_id = '', @TTYCode = '', @DistCode = '', @SRCode = '', "
+                        f"@Period = '{period}' WITH RESULT SETS (("
+                        "division VARCHAR(35), zone VARCHAR(35), area VARCHAR(50), "
+                        "period VARCHAR(6), distributorcode VARCHAR(10), sdmscode VARCHAR(100), "
+                        "distributorname VARCHAR(50), srcode VARCHAR(6), srname VARCHAR(50), "
+                        "targetvalue NUMERIC(18, 2), achievement NUMERIC(18, 2), "
+                        "percentage NUMERIC(18, 2), territorycode VARCHAR(5)))"
+                    )
+                    openquery = remote_query.replace("'", "''")
+                    columns = (
+                        "[division], [zone], [area], [period], [distributorcode], [sdmscode], "
+                        "[distributorname], [srcode], [srname], [targetvalue], [achievement], "
+                        "[percentage], [territorycode]"
+                    )
+                    sql = f"""
+SET NOCOUNT ON;
+TRUNCATE TABLE {target};
+INSERT INTO {target} ({columns})
+SELECT {columns}
+FROM OPENQUERY([BOOM_LINK], '{openquery}');
+SELECT CONVERT(bigint, @@ROWCOUNT) AS row_count;
+"""
+
+                count = conn.exec_driver_sql(sql).scalar_one()
+                return int(count or 0)
+        finally:
+            engine.dispose()
 
     def _set_initialization_state(self, report: ReportTable, status: str, error: str | None) -> None:
         existing = self.repo.get_dataset(self._dataset_id(report.key))
@@ -234,14 +326,9 @@ class DatabaseIngestion:
             return frame
         if report.key == "customer_list":
             return self._execute_procedure(report, ["", "", "", 0, 0])
-        if report.key == "target_vs_ach":
-            frames = []
-            for period in self._periods(self.settings.database_history_months):
-                frames.append(self._execute_procedure(report, ["", "", "", "", period, 0, 0]))
-            return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
-        start = self._month_start_months_ago(self.settings.database_history_months)
-        end = date.today()
-        return self._execute_procedure(report, ["", "", "", "", "", "", "", "", start.isoformat(), end.isoformat(), 0, 0, "", 0])
+        if report.key in LINKED_SERVER_REPORT_KEYS:
+            raise RuntimeError(f"{report.title} must be refreshed through the AIDataset linked server.")
+        raise KeyError(f"No procedure parameter mapping exists for {report.key}.")
 
     def _execute_procedure(self, report: ReportTable, params: list[Any]) -> pd.DataFrame:
         engine = create_engine(self.settings.source_sqlserver_url, pool_pre_ping=True)

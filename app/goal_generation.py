@@ -84,7 +84,6 @@ def _request_goal_json(user_prompt: str, summary: Any, text_gen: Any, model: str
         response = text_gen.client.chat.completions.create(
             model=model,
             messages=messages,
-            temperature=0.3,
             response_format={"type": "json_object"},
         )
         content = response.choices[0].message.content
@@ -93,7 +92,7 @@ def _request_goal_json(user_prompt: str, summary: Any, text_gen: Any, model: str
 
         response = text_gen.generate(
             messages=messages,
-            config=TextGenerationConfig(n=1, temperature=0.3, model=model, use_cache=True),
+            config=TextGenerationConfig(n=1, temperature=1.0, model=model, use_cache=True),
         )
         content = response.text[0].content
 

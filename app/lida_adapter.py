@@ -128,7 +128,7 @@ class LidaAdapter:
         text_gen = llm(provider="openai", api_key=self.settings.openai_api_key)
         config = TextGenerationConfig(
             n=1,
-            temperature=0.5,
+            temperature=1.0,
             model=self.settings.openai_model,
             use_cache=False,
         )

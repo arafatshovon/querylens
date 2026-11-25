@@ -206,14 +206,14 @@ def handle_send(prompt: str, dataset_id: str | None, chat_session_id: str | None
 
 
 def build_ui() -> gr.Blocks:
-    with gr.Blocks(title="QueryLens Demo") as demo:
+    with gr.Blocks(title="Hygiene Embedded Business Intelligence") as demo:
         demo.load(js=CHAT_FULLSCREEN_JS)
         dataset_id_state = gr.State(None)
         chat_session_id_state = gr.State(None)
         chat_history_state = gr.State([])
         api_base_url_state = gr.State(DEFAULT_API_BASE_URL)
 
-        gr.Markdown("# QueryLens Demo")
+        gr.Markdown("# Hygiene Embedded Business Intelligence")
         with gr.Row():
             upload = gr.File(label="Upload CSV or Excel", file_types=[".csv", ".xlsx", ".xls"])
             with gr.Column():

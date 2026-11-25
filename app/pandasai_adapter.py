@@ -1,9 +1,12 @@
 from __future__ import annotations
 
-import logging
+import importlib
 import json
+import logging
 import os
 import shutil
+import sys
+from types import ModuleType
 from pathlib import Path
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
@@ -66,11 +69,12 @@ class PandasAIAdapter:
         import pandasai as pai
         from pandasai_litellm.litellm import LiteLLM
 
+        self._install_sqlserver_connector()
+
         llm = LiteLLM(model=self.settings.pandasai_model, api_key=self.settings.openai_api_key)
         pai.config.set(
             {
                 "llm": llm,
-                "temperature": self.settings.pandasai_temperature,
                 "max_retries": self.settings.pandasai_max_retries,
                 "verbose": self.settings.pandasai_verbose,
                 "save_logs": True,
@@ -101,6 +105,34 @@ class PandasAIAdapter:
                 f"Last code: {code or 'not generated'}"
             )
         return response, code
+
+    @staticmethod
+    def _install_sqlserver_connector() -> None:
+        """Register the app's SQLAlchemy implementation with PandasAI's SQL loader."""
+        from sqlglot import Dialect
+
+        # SQLGlot calls the SQL Server dialect "tsql" while PandasAI passes
+        # "sqlserver" to both SQL transpilation and query-safety parsing.
+        if not Dialect.get("sqlserver"):
+            tsql_dialect = Dialect.get("tsql")
+            if not tsql_dialect:
+                raise RuntimeError("SQLGlot's T-SQL dialect is unavailable.")
+            Dialect.classes["sqlserver"] = tsql_dialect
+
+        try:
+            sql_module = importlib.import_module("pandasai_sql")
+        except ModuleNotFoundError as exc:
+            if exc.name != "pandasai_sql":
+                raise
+            # Keep the connector available in local installs that omit the
+            # optional pandasai-sql package as well as in the Docker image.
+            sql_module = ModuleType("pandasai_sql")
+            sys.modules["pandasai_sql"] = sql_module
+
+        if not hasattr(sql_module, "load_from_sqlserver"):
+            from .pandasai_sqlserver import load_from_sqlserver
+
+            sql_module.load_from_sqlserver = load_from_sqlserver
 
     def _sqlserver_dataset(self, pai: Any, dataset: dict[str, Any]) -> Any:
         table_key = dataset.get("source_table")
@@ -151,7 +183,6 @@ class PandasAIAdapter:
         client = OpenAI(api_key=self.settings.openai_api_key)
         response = client.chat.completions.create(
             model=self.settings.openai_model,
-            temperature=0.2,
             response_format={"type": "json_object"},
             messages=[
                 {

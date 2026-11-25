@@ -130,7 +130,6 @@ ANALYTICS_SQLSERVER_HOST=192.168.100.129
 ANALYTICS_SQLSERVER_DATABASE=AIDataset
 ANALYTICS_SQLSERVER_SCHEMA=dbo
 SQLSERVER_ODBC_DRIVER=ODBC Driver 18 for SQL Server
-DATABASE_HISTORY_MONTHS=24
 DATABASE_REFRESH_HOUR=0
 DATABASE_REFRESH_MINUTE=0
 ```
@@ -138,19 +137,24 @@ DATABASE_REFRESH_MINUTE=0
 You can instead provide `SOURCE_SQLSERVER_URL` or `ANALYTICS_SQLSERVER_URL` to
 override the component-based connection settings. Component-based credentials
 are encoded while the URLs are built; credentials embedded in URL overrides
-must be URL-encoded. Give the source login permission to execute the four
-installed report procedures, and the target login
-permission to create/replace the report tables and read them. The source
-procedures also reference linked server `192.168.100.171`, so that connection
-must be available from the source SQL Server.
+must be URL-encoded. Give the source login permission to execute the current
+stock and customer procedures, and the target login permission to read and
+refresh the four report tables. Those two source procedures also read linked
+server `192.168.100.171`, which must remain available from BoomHP.
 
-The four target tables are `querylens_current_stock`,
-`querylens_customer_list`, `querylens_order_vs_ims`, and
-`querylens_target_vs_ach`. The Gradio **Refresh database reports now** button
+The four AIDataset tables are `dbo.tbl_current_stock`,
+`dbo.tbl_customer_list`, `dbo.tbl_OLOrderVsIMS`, and
+`dbo.tbl_TargetVsAch`. The Gradio **Refresh database reports now** button
 queues an immediate refresh; Celery Beat refreshes them nightly. On API startup,
-QueryLens also checks the target schema: existing report tables are registered
-without changing their data, and only missing tables are populated from
-BoomHP. The API remains available while this runs. Current stock is retained as
-dated snapshots for two years. The order report covers the configured history
-window, and target versus achievement is loaded by month. Uploaded Excel and
-CSV datasets continue to use the existing path.
+QueryLens registers these existing tables without changing their data.
+
+Current stock and customer list are fetched from the BoomHP source connection.
+The order/IMS and target/achievement refreshes run on AIDataset through linked
+server `BOOM_LINK`, so the large result sets do not pass through the app worker.
+Order/IMS is replaced with the current month-to-date result each night. Target
+versus achievement is replaced with the current `YYYYMM` period. The AIDataset
+SQL login needs permission to truncate and insert into these tables, and the
+`BOOM_LINK` linked server must have data access for `OPENQUERY` and RPC OUT for
+the remote order/IMS procedure. Current stock is retained as dated snapshots
+for two years. Uploaded Excel and CSV datasets continue to use the existing
+path.
